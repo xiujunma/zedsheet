@@ -84,6 +84,8 @@ import init, {
 await init();                              // load the wasm (call once)
 mount("#my-grid");                         // blank sheet (pass JSON to seed)
 on_change("#my-grid", (json) => { ... });  // fires after every edit
+// localStorage restore is opt-in. The demo `#zedsheet` still restores.
+// mount_with_options("#my-grid", { persist: true }, seed);
 ```
 
 Every function takes the mounted container's CSS selector, except

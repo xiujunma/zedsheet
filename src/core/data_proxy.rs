@@ -7,7 +7,8 @@ use crate::core::cond_format::{lerp3_hex, lerp_hex, CondRule};
 use crate::core::merges::Merges;
 use crate::core::outline::OutlineGroup;
 use crate::core::row::Row;
-use crate::core::state::{Clipboard, History, Scroll, Selector};
+use crate::core::formula_cache::{self, FrozenDeps};
+use crate::core::state::{Clipboard, Scroll, Selector};
 use crate::core::table::Table;
 use crate::core::validation::{Validation, Validations};
 use crate::formula::parser::{tokenize, Token};
@@ -226,7 +227,6 @@ pub struct DataProxy {
     pub validations: Validations,
     pub selector: Selector,
     pub scroll: Scroll,
-    pub history: History,
     pub clipboard: Clipboard,
     pub auto_filter: AutoFilter,
     /// Conditional-formatting rules, evaluated at render time (issue #11).
@@ -328,12 +328,27 @@ pub struct DataProxy {
     /// in unzoomed model pixels. Transient — not serialized; print stamps 1.0.
     zoom: f64,
     /// Computed dynamic-array spills (issue #33). A pure function of the
-    /// sheet's cells, rebuilt lazily when `spills_dirty` — so a `clone()`
-    /// (undo snapshots, `find_sheet`) carries a cache consistent with its
-    /// own cell snapshot. Transient — not part of the serialized wire format.
+    /// sheet's cells, rebuilt lazily when `spills_dirty` or the recorded
+    /// spill precedents are stale — so a `clone()` (undo snapshots,
+    /// `find_sheet`) carries a cache consistent with its own cell snapshot.
+    /// Transient — not part of the serialized wire format.
     spills: RefCell<SpillCache>,
-    /// Set by every value-changing mutation; cleared by `ensure_spills`.
+    /// Set when a mutation can change spill topology (new anchor, blockage,
+    /// structural edit). Precedent edits are picked up by `spill_deps_fresh`
+    /// without a full scan. Cleared by `ensure_spills`.
     spills_dirty: std::cell::Cell<bool>,
+    /// Scalar formula results keyed by cell on this sheet (review M1).
+    /// Freshness is decided by [`formula_cache`] versions, so an unrelated
+    /// edit does not force a re-eval. Transient — not serialized. Cloned
+    /// with the sheet; undo restores the old map, which then misses because
+    /// the clock has moved on.
+    formula_cache: RefCell<HashMap<(usize, usize), FormulaCacheEntry>>,
+    /// Times `eval_expr` has run on this proxy. Cache hits do not increment it.
+    eval_count: std::cell::Cell<u64>,
+    /// Ceiling for `SEQUENCE` / `RANDARRAY` / `MAKEARRAY` (review M2).
+    /// Shared across clones of this sheet via `Rc` so the renderer copy and
+    /// the registry entry stay in lockstep. Not serialized.
+    max_array_cells: Rc<std::cell::Cell<usize>>,
     /// Re-entrancy guard: evaluating anchors during a rebuild must not
     /// trigger a nested rebuild.
     spills_computing: std::cell::Cell<bool>,
@@ -351,6 +366,21 @@ struct SpillCache {
     /// including the anchor itself (so volatile RANDARRAY anchors render the
     /// same numbers as their spilled cells).
     values: HashMap<(usize, usize), Value>,
+    /// Precedents of every anchor at the last rebuild. Unrelated edits leave
+    /// this fresh so `ensure_spills` does not rescan the sheet.
+    deps: FrozenDeps,
+    /// Array cap the rebuild ran under. A host cap change forces a rebuild.
+    built_cap: usize,
+}
+
+/// One cached scalar formula result (review M1).
+#[derive(Clone, Debug)]
+struct FormulaCacheEntry {
+    expr: String,
+    cap: usize,
+    value: Result<Value, EvalErr>,
+    deps: FrozenDeps,
+    self_ver: u32,
 }
 
 impl Default for DataProxy {
@@ -367,7 +397,6 @@ impl Default for DataProxy {
             validations: Validations::new(),
             selector: Selector::new(),
             scroll: Scroll::new(),
-            history: History::new(),
             clipboard: Clipboard::new(),
             auto_filter: AutoFilter::new(),
             cond_formats: Vec::new(),
@@ -396,6 +425,9 @@ impl Default for DataProxy {
             spills: RefCell::new(SpillCache::default()),
             spills_dirty: std::cell::Cell::new(true),
             spills_computing: std::cell::Cell::new(false),
+            formula_cache: RefCell::new(HashMap::new()),
+            eval_count: std::cell::Cell::new(0),
+            max_array_cells: Rc::new(std::cell::Cell::new(formula_cache::host_max_array_cells())),
         }
     }
 }
@@ -561,7 +593,6 @@ impl DataProxy {
         if !self.is_cell_editable(ri, ci) {
             return;
         }
-        self.mark_spills_dirty();
         let cell = self.get_cell_or_new(ri, ci);
         // Phase 4.5b inline-edit: when the user types into the
         // formula bar of a rich-text cell, decide whether to keep
@@ -576,6 +607,7 @@ impl DataProxy {
             }
         }
         cell.set_text(text);
+        self.note_cell_changed(ri, ci);
     }
 
     pub fn get_cell_text(&self, ri: usize, ci: usize) -> String {
@@ -618,7 +650,8 @@ impl DataProxy {
             }
             let mut visited: Visited = HashSet::new();
             visited.insert((self.name.clone(), ri, ci));
-            match self.eval_expr(expr, (ri, ci), &mut visited) {
+            let (result, _) = self.eval_formula_cached(ri, ci, expr, &mut visited);
+            match result {
                 Ok(v) => value_display(&v),
                 Err(e) => e.code().to_string(),
             }
@@ -637,10 +670,130 @@ impl DataProxy {
 
     // --- Dynamic-array spill (issue #33) ---
 
-    /// Flag the spill cache stale. Called by every mutation that can change a
-    /// cell's value or a formula's meaning; cheap — the rebuild is lazy.
+    /// Flag a structural spill rebuild. Also drops this sheet's formula cache:
+    /// row/column indexes in the cache would no longer match the cells.
     pub fn mark_spills_dirty(&self) {
+        self.note_sheet_structure();
+    }
+
+    /// Active array-function cell ceiling (review M2).
+    pub fn max_array_cells(&self) -> usize {
+        self.max_array_cells.get()
+    }
+
+    /// Lower or raise the array ceiling for this sheet. Clones share the
+    /// cell, so the renderer copy and the registry entry update together.
+    /// Cached results store the cap they were computed with and miss when it
+    /// changes; spill rebuilds compare `built_cap`.
+    pub fn set_max_array_cells(&self, n: usize) {
+        self.max_array_cells.set(formula_cache::clamp_array_cap(n));
+    }
+
+    fn sheet_key(&self) -> String {
+        self.name.to_uppercase()
+    }
+
+    /// One cell's value changed. Bumps that cell's version (and the volatile
+    /// epoch) and dirties spills only when the edit can change which cells
+    /// are anchors or blocked.
+    fn note_cell_changed(&self, ri: usize, ci: usize) {
+        formula_cache::bump_cell(&self.sheet_key(), ri, ci);
+        if self.cell_affects_spill_topology(ri, ci) {
+            self.spills_dirty.set(true);
+        }
+    }
+
+    /// Insert/delete, sort, hide, or a full `set_data`. Every formula that
+    /// read this sheet misses; the local result map is dropped because
+    /// coordinates may have moved.
+    fn note_sheet_structure(&self) {
+        formula_cache::bump_sheet(&self.sheet_key());
+        self.formula_cache.borrow_mut().clear();
         self.spills_dirty.set(true);
+    }
+
+    /// Named-range definitions changed. Every cache entry records the names
+    /// epoch, so this misses without scanning.
+    fn note_names_changed(&self) {
+        formula_cache::bump_names();
+        self.spills_dirty.set(true);
+    }
+
+    fn cell_affects_spill_topology(&self, ri: usize, ci: usize) -> bool {
+        let text = self.get_cell_text(ri, ci);
+        if text.starts_with('=') && is_spill_candidate(&text) {
+            return true;
+        }
+        let spills = self.spills.borrow();
+        // A blocked anchor does not record the cells it wanted, so clearing
+        // an obstruction would otherwise look unrelated. Any edit while a
+        // spill is blocked rebuilds; once it fits, unrelated edits stay cheap.
+        spills.anchors.values().any(|sz| sz.is_none())
+            || spills.anchors.contains_key(&(ri, ci))
+            || spills.values.contains_key(&(ri, ci))
+            || spills.deps.mentions_cell(&self.sheet_key(), ri, ci)
+    }
+
+    fn spill_deps_fresh(&self) -> bool {
+        let spills = self.spills.borrow();
+        spills.built_cap == self.max_array_cells() && spills.deps.is_fresh()
+    }
+
+    /// Evaluate `expr` for `(ri, ci)`, returning a cached scalar when the
+    /// recorded precedents are still current.
+    fn eval_formula_cached(
+        &self,
+        ri: usize,
+        ci: usize,
+        expr: &str,
+        visited: &mut Visited,
+    ) -> (Result<Value, EvalErr>, FrozenDeps) {
+        let cap = self.max_array_cells();
+        let sheet = self.sheet_key();
+        if let Some(hit) = self.formula_cache_hit(ri, ci, expr, cap, &sheet) {
+            formula_cache::merge_into_parent(&hit.1);
+            return hit;
+        }
+        formula_cache::push_frame(&sheet);
+        let result = self.eval_expr(expr, (ri, ci), visited);
+        let frame = formula_cache::pop_frame();
+        let deps = frame.freeze();
+        // Arrays live in the spill cache; lambdas are applied immediately.
+        // Both are large or short-lived, so they stay out of this map.
+        if !matches!(result, Ok(Value::Array(_)) | Ok(Value::Lambda { .. })) {
+            let self_ver = formula_cache::cell_version(&sheet, ri, ci);
+            self.formula_cache.borrow_mut().insert(
+                (ri, ci),
+                FormulaCacheEntry {
+                    expr: expr.to_string(),
+                    cap,
+                    value: result.clone(),
+                    deps: deps.clone(),
+                    self_ver,
+                },
+            );
+        }
+        formula_cache::merge_into_parent(&deps);
+        (result, deps)
+    }
+
+    fn formula_cache_hit(
+        &self,
+        ri: usize,
+        ci: usize,
+        expr: &str,
+        cap: usize,
+        sheet: &str,
+    ) -> Option<(Result<Value, EvalErr>, FrozenDeps)> {
+        let entry = self.formula_cache.borrow().get(&(ri, ci))?.clone();
+        if entry.expr != expr
+            || entry.cap != cap
+            || entry.self_ver != formula_cache::cell_version(sheet, ri, ci)
+            || !entry.deps.is_fresh()
+        {
+            return None;
+        }
+        Some((entry.value, entry.deps))
     }
 
     /// Successful multi-cell spill ranges, for the renderer's outline.
@@ -664,7 +817,12 @@ impl DataProxy {
     /// order, so a spill can feed a later one; the `spills_computing` guard
     /// keeps the evaluation those rebuilds trigger from recursing back here.
     fn ensure_spills(&self) {
-        if self.spills_computing.get() || !self.spills_dirty.get() {
+        if self.spills_computing.get() {
+            return;
+        }
+        // Precedent edits miss `spills_dirty` on purpose. Freshness of the
+        // recorded reads (and the array cap) decides whether to rescan.
+        if !self.spills_dirty.get() && self.spill_deps_fresh() {
             return;
         }
         self.spills_computing.set(true);
@@ -672,6 +830,7 @@ impl DataProxy {
             let mut cache = self.spills.borrow_mut();
             cache.anchors.clear();
             cache.values.clear();
+            cache.deps = FrozenDeps::default();
         }
         // Candidate anchors: formulas mentioning an array function. Only
         // these can evaluate to a `Value::Array` at top level.
@@ -684,6 +843,7 @@ impl DataProxy {
             }
         }
         anchors.sort_unstable();
+        let mut dep_acc = formula_cache::DepFrame::new(&self.sheet_key());
         for (ri, ci) in anchors {
             let text = self.get_cell_text(ri, ci);
             let Some(expr) = text.strip_prefix('=') else {
@@ -693,7 +853,9 @@ impl DataProxy {
             visited.insert((self.name.clone(), ri, ci));
             // Scalar results and errors take the ordinary display path; only
             // a genuine array result is a spill anchor.
-            let Ok(Value::Array(grid)) = self.eval_expr(expr, (ri, ci), &mut visited) else {
+            let (result, frozen) = self.eval_formula_cached(ri, ci, expr, &mut visited);
+            dep_acc.merge_frozen(&frozen);
+            let Ok(Value::Array(grid)) = result else {
                 continue;
             };
             let rows = grid.len();
@@ -734,8 +896,30 @@ impl DataProxy {
                 }
             }
         }
+        {
+            let mut cache = self.spills.borrow_mut();
+            cache.deps = dep_acc.freeze();
+            cache.built_cap = self.max_array_cells();
+        }
         self.spills_dirty.set(false);
         self.spills_computing.set(false);
+        // Readers of an anchor or a covered cell must miss. The spill formula
+        // itself usually does not list those cells as precedents (SEQUENCE
+        // reads nothing; a blockage is topology, not a dependency).
+        self.publish_spill_versions();
+    }
+
+    fn publish_spill_versions(&self) {
+        let keys: Vec<(usize, usize)> = {
+            let cache = self.spills.borrow();
+            let mut keys: Vec<(usize, usize)> = cache.anchors.keys().copied().collect();
+            keys.extend(cache.values.keys().copied());
+            keys
+        };
+        let sheet = self.sheet_key();
+        for (row, col) in keys {
+            formula_cache::bump_cell_value(&sheet, row, col);
+        }
     }
 
     /// Overlay the first matching conditional-format rule onto `style`
@@ -998,6 +1182,9 @@ impl DataProxy {
     /// it. Blank cells resolve to 0, matching the engine's historic numeric
     /// behavior. Nested formulas recurse with a circular-ref guard.
     fn resolve_value(&self, ri: usize, ci: usize, visited: &mut Visited) -> Result<Value, EvalErr> {
+        // Record the read on the formula that asked, before any cache hit,
+        // so parents depend on this cell even when the value is cached.
+        formula_cache::note_read(&self.name, ri, ci);
         // Key by sheet so the same (row, col) on different sheets don't collide
         // and a cross-sheet cycle is detected (issue #4).
         let key = (self.name.clone(), ri, ci);
@@ -1024,7 +1211,7 @@ impl DataProxy {
                 None => {}
             }
             visited.insert(key.clone());
-            let v = self.eval_expr(expr, (ri, ci), visited);
+            let (v, _) = self.eval_formula_cached(ri, ci, expr, visited);
             visited.remove(&key);
             v
         } else {
@@ -1054,16 +1241,21 @@ impl DataProxy {
         cell: (usize, usize),
         visited: &mut Visited,
     ) -> Result<Value, EvalErr> {
+        // Cache hits return before this, so the counter measures real evals.
+        self.eval_count
+            .set(self.eval_count.get().saturating_add(1));
         // Track the calling cell for position-aware functions (ROW/COLUMN),
         // save/restore so a nested cell-ref eval restores the outer cell on
         // return — `=ROW() + B1 + ROW()` keeps both ROW()s reading this cell
         // even though resolving B1 re-enters eval_expr (issue #37).
+        let prev_cap = formula_cache::push_array_cap(self.max_array_cells());
         let prev = self.eval_cell.get();
         self.eval_cell.set(cell);
         let tokens = tokenize(expr);
         let mut pos = 0usize;
         let v = self.parse_cmp(&tokens, &mut pos, visited);
         self.eval_cell.set(prev);
+        formula_cache::pop_array_cap(prev_cap);
         v
     }
 
@@ -1988,8 +2180,19 @@ impl DataProxy {
         if spans.len() != 3 {
             return Err(EvalErr::Value);
         }
-        let nrows = self.eval_span(t, spans[0], vis)?.as_number() as usize;
-        let ncols = self.eval_span(t, spans[1], vis)?.as_number() as usize;
+        let nrows_f = self.eval_span(t, spans[0], vis)?.as_number();
+        let ncols_f = self.eval_span(t, spans[1], vis)?.as_number();
+        if !nrows_f.is_finite() || !ncols_f.is_finite() || nrows_f < 0.0 || ncols_f < 0.0 {
+            return Err(EvalErr::Num);
+        }
+        let nrows = nrows_f as usize;
+        let ncols = ncols_f as usize;
+        // Same ceiling as SEQUENCE / RANDARRAY (review M2). Fail before
+        // allocating the grid. A zero axis still yields an empty array,
+        // matching the previous loop.
+        if nrows > 0 && ncols > 0 && !formula_cache::array_dims_ok(nrows, ncols) {
+            return Err(EvalErr::Num);
+        }
         let lambda = self.eval_span(t, spans[2], vis)?;
         let Value::Lambda { params, .. } = &lambda else {
             return Err(EvalErr::Value);
@@ -2186,6 +2389,9 @@ impl DataProxy {
     /// sheet (issue #14). Supports "address", "col", "row", "filename" (sheet
     /// name), and "contents".
     fn eval_cell_fn(&self, args: &[Result<Arg, EvalErr>]) -> Result<Value, EvalErr> {
+        // CELL reads sheet metadata (width, format, contents) that the
+        // precedent tracker does not see cell-by-cell. Treat it as volatile.
+        formula_cache::note_volatile();
         let info_type = match args.first() {
             Some(Ok(a)) => a.to_scalar().as_text().to_lowercase(),
             Some(Err(e)) => return Err(*e),
@@ -2309,8 +2515,8 @@ impl DataProxy {
     }
 
     pub fn set_cell(&mut self, ri: usize, ci: usize, cell: Cell) {
-        self.mark_spills_dirty();
         self.rows.entry(ri).or_default().set_cell(ci, cell);
+        self.note_cell_changed(ri, ci);
     }
 
     pub fn get_note(&self, ri: usize, ci: usize) -> Option<String> {
@@ -2392,9 +2598,9 @@ impl DataProxy {
 
     /// Define (or replace) a sheet-scoped named range. Names are case-insensitive.
     pub fn set_named_range(&mut self, name: &str, range_expr: &str) {
-        self.mark_spills_dirty();
         self.named_ranges
             .insert(name.to_uppercase(), range_expr.to_string());
+        self.note_names_changed();
     }
 
     /// The range expression for a name (e.g. `"B2:B3"`), if defined.
@@ -2417,14 +2623,20 @@ impl DataProxy {
         self.workbook_named_ranges
             .borrow_mut()
             .insert(name.to_uppercase(), range_expr.to_string());
+        self.note_names_changed();
     }
 
     /// Remove a workbook-wide name; returns whether it existed.
     pub fn remove_workbook_named_range(&self, name: &str) -> bool {
-        self.workbook_named_ranges
+        let removed = self
+            .workbook_named_ranges
             .borrow_mut()
             .remove(&name.to_uppercase())
-            .is_some()
+            .is_some();
+        if removed {
+            self.note_names_changed();
+        }
+        removed
     }
 
     /// Iterate every workbook-wide name (Phase 5.5). Returned as a
@@ -2439,8 +2651,11 @@ impl DataProxy {
 
     /// Remove a named range; returns whether it existed.
     pub fn remove_named_range(&mut self, name: &str) -> bool {
-        self.mark_spills_dirty();
-        self.named_ranges.remove(&name.to_uppercase()).is_some()
+        let removed = self.named_ranges.remove(&name.to_uppercase()).is_some();
+        if removed {
+            self.note_names_changed();
+        }
+        removed
     }
 
     /// Inclusive cell bounds `(r0, c0, r1, c1)` for a defined name (for the name
@@ -2766,10 +2981,10 @@ impl DataProxy {
     }
 
     pub fn delete_cell(&mut self, ri: usize, ci: usize) {
-        self.mark_spills_dirty();
         if let Some(row) = self.rows.get_mut(&ri) {
             row.delete_cell(ci);
         }
+        self.note_cell_changed(ri, ci);
     }
 
     /// Insert `n` blank rows at `at`, shifting existing rows down.
@@ -2909,7 +3124,20 @@ impl DataProxy {
 
     /// Hide or reveal row `ri`.
     pub fn set_row_hidden(&mut self, ri: usize, hide: bool) {
-        self.rows.entry(ri).or_default().set_hide(hide);
+        let changed = {
+            let row = self.rows.entry(ri).or_default();
+            if row.hide == hide {
+                false
+            } else {
+                row.set_hide(hide);
+                true
+            }
+        };
+        // SUBTOTAL and other readers of this sheet must recompute when
+        // visibility changes. A no-op hide (filter reapply) does not.
+        if changed {
+            self.mark_spills_dirty();
+        }
     }
 
     // --- Row/column outline groups (issue #30) ---
@@ -3056,7 +3284,11 @@ impl DataProxy {
 
     /// Hide or reveal column `ci`.
     pub fn set_col_hidden(&mut self, ci: usize, hide: bool) {
+        let changed = self.is_col_hidden(ci) != hide;
         self.cols.set_hide(ci, hide);
+        if changed {
+            self.mark_spills_dirty();
+        }
     }
 
     /// Whether column `ci` is currently hidden.
@@ -3118,6 +3350,8 @@ impl DataProxy {
         }
         self.merges
             .delete_intersecting(&CellRange::new(r0, c0, r1, c1));
+        // Shifted cells keep their text, so per-cell versions would lie.
+        self.mark_spills_dirty();
     }
 
     /// Delete the rectangle (`r0,c0`)–(`r1,c1`), pulling the cells beyond it
@@ -3264,14 +3498,6 @@ impl DataProxy {
 
     pub fn is_clipboard_clear(&self) -> bool {
         self.clipboard.is_clear()
-    }
-
-    pub fn can_undo(&self) -> bool {
-        self.history.can_undo()
-    }
-
-    pub fn can_redo(&self) -> bool {
-        self.history.can_redo()
     }
 
     pub fn set_selected_cell(&mut self, ri: usize, ci: usize) {
@@ -3827,6 +4053,8 @@ impl DataProxy {
                 }
             }
         }
+        // Replaced cells must not keep formula results from the previous book.
+        self.mark_spills_dirty();
     }
 
     pub fn get_data_json(&self) -> String {
@@ -5511,7 +5739,7 @@ fn apply_array_function(upper: &str, fargs: &[Arg]) -> Result<Option<Value>, Eva
             if rows == 0 || cols == 0 {
                 return Err(EvalErr::Calc);
             }
-            if rows.saturating_mul(cols) > 1_000_000 {
+            if !formula_cache::array_dims_ok(rows, cols) {
                 return Err(EvalErr::Num);
             }
             let (start, step) = (num(2, 1.0), num(3, 1.0));
@@ -5538,9 +5766,10 @@ fn apply_array_function(upper: &str, fargs: &[Arg]) -> Result<Option<Value>, Eva
                 return Err(EvalErr::Value);
             }
             let (rows, cols) = (rows as usize, cols as usize);
-            if rows.saturating_mul(cols) > 1_000_000 {
+            if !formula_cache::array_dims_ok(rows, cols) {
                 return Err(EvalErr::Num);
             }
+            formula_cache::note_volatile();
             let (min, max) = (num(2, 0.0), num(3, 1.0));
             if min > max {
                 return Err(EvalErr::Value);
@@ -5688,8 +5917,14 @@ fn apply_function(name: &str, fargs: &[Arg]) -> Result<Value, EvalErr> {
         "SECOND" => crate::core::date::time_parts(first).2 as f64,
         // Excel default WEEKDAY: 1 = Sunday … 7 = Saturday.
         "WEEKDAY" => ((first.floor() as i64 - 1).rem_euclid(7) + 1) as f64,
-        "TODAY" => today_serial(),
-        "NOW" => now_serial(),
+        "TODAY" => {
+            formula_cache::note_volatile();
+            today_serial()
+        }
+        "NOW" => {
+            formula_cache::note_volatile();
+            now_serial()
+        }
 
         // --- Financial functions ---
         "PMT" => pmt(
@@ -9804,5 +10039,83 @@ mod tests {
         let mut legacy_back = DataProxy::new("t");
         legacy_back.set_data(legacy);
         assert!(legacy_back.shapes.is_empty());
+    }
+
+    #[test]
+    fn formula_cache_reuses_results_until_a_precedent_changes() {
+        let mut d = DataProxy::new("cache-sheet");
+        d.set_cell_text(0, 0, "1");
+        d.set_cell_text(0, 1, "=A1+1");
+        d.set_cell_text(0, 2, "9");
+        assert_eq!(d.cell_raw_value(0, 1), "2");
+        let n = d.eval_count.get();
+        assert!(n >= 1);
+        assert_eq!(d.cell_raw_value(0, 1), "2");
+        assert_eq!(d.eval_count.get(), n, "a second read must hit the cache");
+        d.set_cell_text(0, 2, "8");
+        assert_eq!(d.cell_raw_value(0, 1), "2");
+        assert_eq!(
+            d.eval_count.get(),
+            n,
+            "an unrelated edit must not re-evaluate B1"
+        );
+        d.set_cell_text(0, 0, "4");
+        assert_eq!(d.cell_raw_value(0, 1), "5");
+        assert!(d.eval_count.get() > n);
+    }
+
+    #[test]
+    fn spill_rebuild_skips_unrelated_cells() {
+        let mut d = DataProxy::new("spill-cache");
+        d.set_cell_text(0, 0, "=SEQUENCE(2,1,1,1)");
+        assert_eq!(d.cell_raw_value(0, 0), "1");
+        assert_eq!(d.cell_raw_value(1, 0), "2");
+        let n = d.eval_count.get();
+        d.set_cell_text(9, 9, "note");
+        assert_eq!(d.cell_raw_value(1, 0), "2");
+        assert_eq!(
+            d.eval_count.get(),
+            n,
+            "editing a cell outside the spill must not rebuild SEQUENCE"
+        );
+        d.set_cell_text(1, 0, "x");
+        assert_eq!(d.cell_raw_value(0, 0), "#SPILL!");
+    }
+
+    #[test]
+    fn cross_sheet_cache_tracks_the_referenced_cell_only() {
+        let (mut a, sheets) = two_sheet_workbook(&[(0, 0, "7"), (0, 1, "1")]);
+        a.set_cell_text(0, 0, "=Sheet2!A1+1");
+        assert_eq!(a.cell_raw_value(0, 0), "8");
+        let n = a.eval_count.get();
+        sheets.borrow_mut()[1].set_cell_text(0, 1, "2");
+        assert_eq!(a.cell_raw_value(0, 0), "8");
+        assert_eq!(
+            a.eval_count.get(),
+            n,
+            "Sheet2!B1 is not a precedent of Sheet1!A1"
+        );
+        sheets.borrow_mut()[1].set_cell_text(0, 0, "10");
+        assert_eq!(a.cell_raw_value(0, 0), "11");
+        assert!(a.eval_count.get() > n);
+    }
+
+    #[test]
+    fn sequence_and_makearray_honor_the_array_cap() {
+        let mut d = DataProxy::new("array-cap");
+        // 30 fits in the default 100-row sheet and still exceeds this cap.
+        // The other formulas sit off column A so they don't block the spill.
+        d.set_max_array_cells(10);
+        d.set_cell_text(0, 0, "=SEQUENCE(30,1)");
+        assert_eq!(d.cell_raw_value(0, 0), "#NUM!");
+        d.set_cell_text(0, 2, "=RANDARRAY(5,3)");
+        assert_eq!(d.cell_raw_value(0, 2), "#NUM!");
+        d.set_cell_text(0, 6, "=MAKEARRAY(3,4,LAMBDA(i,j,i+j))");
+        assert_eq!(d.cell_raw_value(0, 6), "#NUM!");
+        d.set_max_array_cells(20_000);
+        d.set_cell_text(0, 0, "=SEQUENCE(30,1)");
+        assert_eq!(d.cell_raw_value(0, 0), "1");
+        d.set_cell_text(0, 6, "=MAKEARRAY(3,2,LAMBDA(i,j,i+j))");
+        assert_eq!(d.cell_raw_value(0, 6), "2");
     }
 }

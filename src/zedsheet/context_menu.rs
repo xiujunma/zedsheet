@@ -68,8 +68,8 @@ pub(crate) fn context_menu_html() -> String {
         item("pivot", "Insert PivotTable…"),
         // Issue #61: Slicers dialog.
         item("slicer", "Insert Slicer…"),
-        // Phase 1.3: Protect Sheet dialog.
-        item("protect", "Protect Sheet…"),
+        // Phase 1.3: edit lock. Not a confidentiality control (review M6).
+        item("protect", "Lock sheet…"),
         // Issue #35: refresh the pivot whose output sheet is the active one.
         item("refresh-pivot", "Refresh pivot"),
         // Issue #30: row/column outline groups + Subtotal.

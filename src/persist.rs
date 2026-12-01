@@ -24,6 +24,12 @@ struct MountState {
     last_json: Option<String>,
     /// Host-registered change callback, invoked with the workbook JSON.
     on_change: Option<js_sys::Function>,
+    /// Host-registered callback for `localStorage` failures (quota).
+    /// Invoked with a short message; the workbook JSON is not repeated.
+    on_storage_error: Option<js_sys::Function>,
+    /// When false, edits still notify `on_change` but are not written to
+    /// `localStorage` (review M3). The demo mount turns this on.
+    persist_local: bool,
     /// Host-registered custom keyboard shortcuts. The key is a
     /// normalised combo like "Ctrl+Shift+K" (case-insensitive on
     /// the key letter); the value is the JS callback to fire.
@@ -130,8 +136,17 @@ pub fn load_saved(selector: &str) -> Option<String> {
 }
 
 fn write_storage(selector: &str, json: &str) {
-    if let Some(ls) = local_storage() {
-        let _ = ls.set_item(&storage_key(selector), json);
+    let Some(ls) = local_storage() else {
+        return;
+    };
+    if let Err(err) = ls.set_item(&storage_key(selector), json) {
+        report_storage_error(
+            selector,
+            &format!(
+                "localStorage quota exceeded saving the workbook for {selector} ({})",
+                js_err_text(&err)
+            ),
+        );
     }
 }
 
@@ -145,6 +160,34 @@ pub fn set_on_change(selector: &str, cb: Option<js_sys::Function>) {
     });
 }
 
+/// Register (or clear) a callback invoked when a `localStorage` write fails,
+/// typically because the origin quota is full (review M4).
+pub fn set_on_storage_error(selector: &str, cb: Option<js_sys::Function>) {
+    STATE.with(|s| {
+        s.borrow_mut()
+            .entry(selector.to_string())
+            .or_default()
+            .on_storage_error = cb;
+    });
+}
+
+fn report_storage_error(selector: &str, message: &str) {
+    let callback = STATE.with(|s| {
+        s.borrow()
+            .get(selector)
+            .and_then(|st| st.on_storage_error.clone())
+    });
+    if let Some(cb) = callback {
+        let _ = cb.call1(&JsValue::NULL, &JsValue::from_str(message));
+    }
+}
+
+fn js_err_text(err: &JsValue) -> String {
+    err.as_string()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "storage write failed".to_string())
+}
+
 /// Seed the de-dup baseline without saving or notifying. Used right after mount
 /// + restore so the next genuine edit is what triggers persistence.
 pub fn seed_baseline(selector: &str, json: &str) {
@@ -156,13 +199,14 @@ pub fn seed_baseline(selector: &str, json: &str) {
     });
 }
 
-/// Enable persistence for a mount (called once mount + restore has finished).
-pub fn arm(selector: &str) {
+/// Enable change notification for a mount (called once mount + restore has
+/// finished). `persist_local` also writes the workbook JSON to `localStorage`.
+pub fn arm(selector: &str, persist_local: bool) {
     STATE.with(|s| {
-        s.borrow_mut()
-            .entry(selector.to_string())
-            .or_default()
-            .armed = true;
+        let mut map = s.borrow_mut();
+        let st = map.entry(selector.to_string()).or_default();
+        st.armed = true;
+        st.persist_local = persist_local;
     });
 }
 
@@ -187,7 +231,14 @@ pub fn note_change(selector: &str, json: &str) {
     if !proceed {
         return;
     }
-    write_storage(selector, json);
+    let write_local = STATE.with(|s| {
+        s.borrow()
+            .get(selector)
+            .is_some_and(|st| st.persist_local)
+    });
+    if write_local {
+        write_storage(selector, json);
+    }
     // Phase 5.7: also fire the host's debounced IDB writer if
     // they registered one via `enable_idb_persist`. The IDB
     // path runs in parallel with localStorage; the host's
@@ -212,15 +263,61 @@ fn recent_files_key(selector: &str) -> String {
     format!("zedsheet::recent::{selector}")
 }
 
-/// One entry in the recent-files list. The `json` is the full
-/// workbook JSON; the host can `load_data(selector, json)` to
-/// restore. `timestamp_ms` is the wall-clock ms at the time the
-/// entry was added (use Date.now() on the JS side).
+/// One entry in the recent-files list. The list stores metadata only
+/// (review M4): a content fingerprint (`handle`), the UTF-8 byte length
+/// of the workbook, and a timestamp. The host keeps the bytes itself
+/// (IndexedDB or its own store) under `handle`. `json` is accepted when
+/// reading older `localStorage` values and is cleared on the next write.
+///
+/// The list is capped at [`RECENT_FILES_MAX`] (10) entries per mount.
+/// A full workbook snapshot still lives under `zedsheet::{selector}` when
+/// local persistence is enabled; that key is the one that can approach
+/// the origin quota (often 5 MB).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecentFile {
     pub name: String,
-    pub json: String,
+    /// FNV-1a 64 of the workbook JSON, hex. Empty until the entry is pushed
+    /// or migrated off a legacy `json` payload.
+    #[serde(default)]
+    pub handle: String,
+    /// UTF-8 byte length of the workbook JSON. Not the payload.
+    #[serde(default)]
+    pub bytes: u64,
     pub timestamp_ms: u64,
+    /// Legacy full workbook payload. Parsed so old lists still load; never
+    /// written back.
+    #[serde(default, skip_serializing)]
+    pub json: String,
+}
+
+/// FNV-1a 64, rendered as 16 lowercase hex digits.
+pub fn content_handle(bytes: &[u8]) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in bytes {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+/// Drop legacy `json` payloads, filling `handle` / `bytes` when missing.
+/// Returns whether any entry changed.
+pub fn normalize_recent(list: &mut [RecentFile]) -> bool {
+    let mut changed = false;
+    for f in list.iter_mut() {
+        if f.json.is_empty() {
+            continue;
+        }
+        if f.handle.is_empty() {
+            f.handle = content_handle(f.json.as_bytes());
+        }
+        if f.bytes == 0 {
+            f.bytes = f.json.len() as u64;
+        }
+        f.json.clear();
+        changed = true;
+    }
+    changed
 }
 
 /// Return the recent-files list for a mount, newest first. Empty
@@ -237,15 +334,30 @@ pub fn get_recent_files(selector: &str) -> Vec<RecentFile> {
     if raw.trim().is_empty() {
         return Vec::new();
     }
-    serde_json::from_str(&raw).unwrap_or_default()
+    let mut list: Vec<RecentFile> = serde_json::from_str(&raw).unwrap_or_default();
+    if normalize_recent(&mut list) {
+        if let Ok(serialized) = serde_json::to_string(&list) {
+            if let Err(err) = ls.set_item(&recent_files_key(selector), &serialized) {
+                report_storage_error(
+                    selector,
+                    &format!(
+                        "localStorage quota exceeded while trimming the recent-files list for {selector} ({})",
+                        js_err_text(&err)
+                    ),
+                );
+            }
+        }
+    }
+    list
 }
 
 /// Append a file to the recent-files list (Phase 5.4). The newest
 /// entry wins: if a file with the same name already exists, it is
 /// moved to the front. The list is capped at `RECENT_FILES_MAX`
-/// entries — older ones are dropped. No-op on an empty name or
-/// when localStorage is unavailable. Pure side-effect; no return
-/// value.
+/// entries — older ones are dropped. `json` is fingerprinted into
+/// `handle` and measured into `bytes`; the payload is not stored.
+/// No-op on an empty name or when localStorage is unavailable.
+/// A failed `setItem` is reported through `on_storage_error`.
 pub fn push_recent_file(selector: &str, name: &str, json: &str, timestamp_ms: u64) {
     if name.is_empty() {
         return;
@@ -253,9 +365,27 @@ pub fn push_recent_file(selector: &str, name: &str, json: &str, timestamp_ms: u6
     let Some(ls) = local_storage() else {
         return;
     };
-    let list = upsert_recent(get_recent_files(selector), name, json, timestamp_ms);
-    if let Ok(serialized) = serde_json::to_string(&list) {
-        let _ = ls.set_item(&recent_files_key(selector), &serialized);
+    let handle = content_handle(json.as_bytes());
+    let bytes = json.len() as u64;
+    let list = upsert_recent(get_recent_files(selector), name, &handle, bytes, timestamp_ms);
+    match serde_json::to_string(&list) {
+        Ok(serialized) => {
+            if let Err(err) = ls.set_item(&recent_files_key(selector), &serialized) {
+                report_storage_error(
+                    selector,
+                    &format!(
+                        "localStorage quota exceeded saving the recent-files list for {selector} ({handle}, {bytes} bytes, max {RECENT_FILES_MAX} metadata entries; workbook JSON is not stored here) ({})",
+                        js_err_text(&err)
+                    ),
+                );
+            }
+        }
+        Err(err) => {
+            report_storage_error(
+                selector,
+                &format!("could not encode the recent-files list for {selector} ({err})"),
+            );
+        }
     }
 }
 
@@ -265,7 +395,8 @@ pub fn push_recent_file(selector: &str, name: &str, json: &str, timestamp_ms: u6
 fn upsert_recent(
     mut list: Vec<RecentFile>,
     name: &str,
-    json: &str,
+    handle: &str,
+    bytes: u64,
     timestamp_ms: u64,
 ) -> Vec<RecentFile> {
     list.retain(|f| f.name != name);
@@ -273,8 +404,10 @@ fn upsert_recent(
         0,
         RecentFile {
             name: name.to_string(),
-            json: json.to_string(),
+            handle: handle.to_string(),
+            bytes,
             timestamp_ms,
+            json: String::new(),
         },
     );
     list.truncate(RECENT_FILES_MAX);
@@ -288,9 +421,12 @@ mod tests {
     #[test]
     fn upsert_recent_inserts_at_front() {
         // An empty list becomes a one-entry list with the new entry first.
-        let list = upsert_recent(Vec::new(), "Q1", "{}", 100);
+        let list = upsert_recent(Vec::new(), "Q1", "abc", 2, 100);
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].name, "Q1");
+        assert_eq!(list[0].handle, "abc");
+        assert_eq!(list[0].bytes, 2);
+        assert!(list[0].json.is_empty());
     }
 
     #[test]
@@ -298,13 +434,14 @@ mod tests {
         // Pushing the same name twice produces one entry with the
         // newer timestamp + json.
         let mut list = Vec::new();
-        list = upsert_recent(list, "Q1", "{\"a\":1}", 100);
-        list = upsert_recent(list, "Q2", "{\"b\":1}", 200);
-        list = upsert_recent(list, "Q1", "{\"a\":2}", 300);
+        list = upsert_recent(list, "Q1", "h1", 7, 100);
+        list = upsert_recent(list, "Q2", "h2", 7, 200);
+        list = upsert_recent(list, "Q1", "h1b", 8, 300);
         assert_eq!(list.len(), 2);
         assert_eq!(list[0].name, "Q1");
         assert_eq!(list[0].timestamp_ms, 300);
-        assert_eq!(list[0].json, "{\"a\":2}");
+        assert_eq!(list[0].handle, "h1b");
+        assert_eq!(list[0].bytes, 8);
         assert_eq!(list[1].name, "Q2");
     }
 
@@ -314,7 +451,7 @@ mod tests {
         // dropped.
         let mut list = Vec::new();
         for i in 0..12 {
-            list = upsert_recent(list, &format!("F{i}"), "{}", i as u64);
+            list = upsert_recent(list, &format!("F{i}"), "h", 2, i as u64);
         }
         assert_eq!(list.len(), RECENT_FILES_MAX);
         // Newest first: F11 is at index 0, F2 is at index 9.
@@ -329,12 +466,33 @@ mod tests {
         // the json string (which itself contains quotes).
         let f = RecentFile {
             name: "Budget 2026".into(),
-            json: r#"{"sheets":[{"name":"A","cells":[]}]}"#.into(),
+            handle: "0123456789abcdef".into(),
+            bytes: 42,
             timestamp_ms: 1_700_000_000_000,
+            json: String::new(),
         };
         let json = serde_json::to_string(&f).unwrap();
+        assert!(!json.contains("\"json\""));
         let back: RecentFile = serde_json::from_str(&json).unwrap();
         assert_eq!(back, f);
+    }
+
+    #[test]
+    fn normalize_recent_strips_legacy_workbook_json() {
+        let payload = r#"{"sheets":[{"name":"A"}]}"#;
+        let mut list = vec![RecentFile {
+            name: "Budget".into(),
+            handle: String::new(),
+            bytes: 0,
+            timestamp_ms: 5,
+            json: payload.into(),
+        }];
+        assert!(normalize_recent(&mut list));
+        assert!(list[0].json.is_empty());
+        assert_eq!(list[0].bytes, payload.len() as u64);
+        assert_eq!(list[0].handle, content_handle(payload.as_bytes()));
+        let stored = serde_json::to_string(&list).unwrap();
+        assert!(!stored.contains(payload));
     }
 
     #[test]

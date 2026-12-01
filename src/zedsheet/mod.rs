@@ -1291,8 +1291,10 @@ impl ZedSheet {
                 *sheets.borrow_mut() = loaded;
                 // Re-wire the shared registry on every restored sheet so
                 // cross-sheet formulas (`Sheet2!A1`) keep resolving (issue #4).
+                let cap = crate::core::formula_cache::host_max_array_cells();
                 for d in sheets.borrow_mut().iter_mut() {
                     d.set_sheets(&sheets);
+                    d.set_max_array_cells(cap);
                 }
                 *active.borrow_mut() = 0;
                 let first = sheets.borrow()[0].clone();
