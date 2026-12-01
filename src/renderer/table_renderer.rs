@@ -1594,7 +1594,8 @@ impl TableRenderer {
     }
 
     /// Record the current data on the undo stack before a mutation, dropping
-    /// the redo history. Call at the start of every user-initiated edit.
+    /// the redo history. This stack is the only undo owner (review M7);
+    /// `DataProxy` does not keep one. Call at the start of every user-initiated edit.
     /// Captures a workbook snapshot (issue #62): the active sheet + its
     /// index. Cross-sheet mutators (add_pivot, add_sheet, etc.) call
     /// [`snapshot_workbook`] instead, which clones the full registry.

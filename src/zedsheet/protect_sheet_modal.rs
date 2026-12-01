@@ -1,17 +1,20 @@
-//! Protect Sheet modal (Phase 1.3).
+//! Lock sheet modal (Phase 1.3, review M6).
+//!
+//! This is an edit lock, not confidentiality. The optional code is a
+//! weak hash stored in the workbook; anyone who can open the file can
+//! remove it. The dialog must not describe the lock as encryption or
+//! as something that keeps data private.
 //!
 //! Two-mode dialog mirroring the active sheet's `SheetProtection`
 //! state (set in `core::sheet_protection`):
 //!
-//! - **Unprotected mode** (`!protection.enabled`): checkbox off,
-//!   password field labelled "Password (optional)". Apply enables
-//!   protection with the given password (or none).
+//! - **Unlocked** (`!protection.enabled`): checkbox off, code field
+//!   labelled "Code (optional)". Apply locks the sheet with that code
+//!   (or none).
 //!
-//! - **Protected mode** (`protection.enabled`): checkbox on,
-//!   password field labelled "Password (required to unlock)".
-//!   Apply only succeeds if the entered password verifies against
-//!   the stored hash. Wrong password surfaces an inline error and
-//!   keeps the sheet locked.
+//! - **Locked** (`protection.enabled`): checkbox on. Apply only
+//!   succeeds if the entered code matches the stored hash. A wrong
+//!   code surfaces an inline error and leaves the sheet locked.
 
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast;
@@ -22,28 +25,26 @@ use super::*;
 const ROOT_CLASS: &str = "zs-protect-sheet-root";
 
 /// HTML for the modal. Hidden by default; opened by the toolbar
-/// "Protect Sheet" item or programmatically.
+/// "Lock sheet" item or programmatically.
 pub(crate) fn protect_sheet_modal_html() -> String {
     let row = "display:flex;align-items:center;gap:8px;margin-bottom:8px;";
     let label = "width:130px;flex:none;";
     format!(
         r##"<div class="zedsheet-modal {root}" role="dialog" aria-modal="true" style="display:none;position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);z-index:1100;background:#fff;border-radius:4px;border:1px solid rgba(0,0,0,0.1);box-shadow:rgba(0,0,0,0.2) 0px 2px 8px;font-size:13px;line-height:1.25em;width:380px;">
             <div class="zedsheet-modal-header" style="padding:8px 12px;border-bottom:1px solid #e6e6e6;font-weight:600;display:flex;align-items:center;justify-content:space-between;">
-                <span>Protect Sheet</span>
+                <span>Lock sheet</span>
                 <span class="zs-protect-close" role="button" tabindex="0" aria-label="Close" style="cursor:pointer;color:#999;font-size:14px;">✕</span>
             </div>
             <div class="zedsheet-modal-content" style="padding:12px;">
                 <div style="display:flex;align-items:center;gap:8px;margin-bottom:12px;">
                     <input class="zs-protect-enable" type="checkbox" id="zs-protect-enable" style="margin:0;"/>
-                    <label for="zs-protect-enable" style="cursor:pointer;">Protect this sheet from edits</label>
+                    <label for="zs-protect-enable" style="cursor:pointer;">Lock this sheet against edits</label>
                 </div>
                 <div style="color:#666;font-size:11px;margin-bottom:8px;">
-                    When protected, the sheet is read-only. Anyone with the password
-                    can unlock it; without a password, the protection is "soft" — anyone
-                    can disable it.
+                    This only blocks edits in the grid. It is not encryption and does not keep the sheet confidential. An optional code is stored as a weak hash in the workbook; anyone who can open the file can remove it.
                 </div>
                 <div style="{row}">
-                    <label class="zs-protect-pwlabel" style="{label}">Password (optional)</label>
+                    <label class="zs-protect-pwlabel" style="{label}">Code (optional)</label>
                     <input class="zs-protect-password" type="password" style="flex:1;padding:3px;" autocomplete="new-password"/>
                 </div>
                 <div class="zs-protect-error" style="display:none;color:#b71c1c;font-size:11px;margin-bottom:8px;"></div>
@@ -87,12 +88,12 @@ pub(crate) fn open_protect_sheet_modal(
     let label_el = modal.query_selector(".zs-protect-pwlabel").ok().flatten();
     let label_text = if protection.enabled {
         if protection.password_hash.is_some() {
-            "Password (required to unlock)"
+            "Code (required to unlock)"
         } else {
-            "Password (leave blank to disable)"
+            "Code (leave blank to remove the lock)"
         }
     } else {
-        "Password (optional)"
+        "Code (optional)"
     };
     if let Some(el) = label_el {
         el.set_text_content(Some(label_text));
@@ -176,7 +177,7 @@ pub(crate) fn wire_protect_sheet_modal(
             && protection.password_hash.is_some()
             && !protection.verify(&password)
         {
-            show_error(&modal_for_apply, "Incorrect password.");
+            show_error(&modal_for_apply, "Incorrect code.");
             return;
         }
         let password_opt = if password.is_empty() {
@@ -218,4 +219,18 @@ pub(crate) fn wire_protect_sheet_modal(
         }
     }
     close_cb.forget();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::protect_sheet_modal_html;
+
+    #[test]
+    fn lock_sheet_copy_does_not_imply_confidentiality() {
+        let html = protect_sheet_modal_html();
+        assert!(html.contains("Lock sheet"));
+        assert!(html.contains("does not keep the sheet confidential"));
+        assert!(!html.contains("Protect Sheet"));
+        assert!(!html.contains("Password"));
+    }
 }
