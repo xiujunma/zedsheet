@@ -110,9 +110,15 @@ formula bar, sheet tabs, menus) is plain DOM, all driven from Rust via
   on the same cell stack — bars first, icons on top. Rules are
   reordered via ↑/↓ buttons in the dialog
 - **Recent files** (host-side, Phase 5.4): `push_recent_file(sel, name,
-  json, timestamp)` + `get_recent_files(sel)` JS APIs back the host's
-  recent-workbooks dropdown. Up to 10 entries, name-based dedup,
-  localStorage-backed (`zedsheet::recent::<selector>`)
+  json, timestamp)` + `get_recent_files(sel)` back the host's
+  recent-workbooks dropdown. Up to 10 entries, name-based dedup.
+  Each entry is metadata only (`name`, `handle`, `bytes`,
+  `timestamp_ms`) — `handle` is a fingerprint of `json`, which is not
+  stored. Keep the workbook in IndexedDB under that handle. The list
+  lives at `zedsheet::recent::<selector>`. A full snapshot is written
+  to `zedsheet::<selector>` only when the mount opts into
+  `localStorage` (`persist: true`, or the demo `#zedsheet`). Quota
+  failures are reported through `on_storage_error`
 - **IndexedDB auto-save** (Phase 5.7): `enable_idb_persist(sel, db,
   store, debounceMs, saveFn, loadFn)` lets the host wire a debounced
   IDB writer in parallel with localStorage. The engine owns the
@@ -125,9 +131,11 @@ formula bar, sheet tabs, menus) is plain DOM, all driven from Rust via
   `set_custom_shortcut(sel, combo, cb)` JS API. Combo is normalised
   (modifier order fixed: Ctrl, Alt, Shift; key case-insensitive).
   Registered combos short-circuit the built-in bindings
-- **Sheet protection** (right-click → Protect Sheet…): `set_protection`
-  blocks every write to a sheet. Optional djb2 password hash stored
-  in the workbook JSON. Wrong password surfaces an inline error
+- **Sheet lock** (right-click → Lock sheet…): `set_protection` blocks
+  edits on a sheet. An optional code is stored as a weak djb2 hash in
+  the workbook JSON. This is an edit lock, not encryption and not
+  confidentiality — anyone who can open the file can remove it. A
+  wrong code surfaces an inline error
 - **PivotTables** (right-click → Insert PivotTable…): source range,
   row/col/value fields, **multi-value fields**, **date grouping**
   (year / quarter / month / day), **page filters**, all 5 aggregations

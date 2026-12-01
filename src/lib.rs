@@ -68,7 +68,9 @@ pub fn start() {
 
 /// Mount a spreadsheet into the element matching `selector` in default
 /// (editable) mode. Optionally seed it with x-spreadsheet-format JSON;
-/// pass `undefined`/empty for a blank sheet.
+/// pass `undefined`/empty for a blank sheet. Does not restore
+/// `localStorage` unless `selector` is the demo `#zedsheet` — host apps
+/// pass `persist: true` to `mount_with_options` when they want that.
 ///
 /// Throws a catchable JS error when no element matches `selector`
 /// (previously this aborted the whole WASM instance).
@@ -80,13 +82,10 @@ pub fn start() {
 /// ```
 #[wasm_bindgen]
 pub fn mount(selector: &str, data_json: Option<String>) -> Result<(), JsValue> {
+    let options = Options::default();
+    apply_host_array_cap(&options);
     let explicit = data_json.filter(|j| !j.trim().is_empty());
-    finish_mount(
-        selector,
-        Options::default(),
-        DataProxy::new("sheet1"),
-        explicit,
-    )
+    finish_mount(selector, options, DataProxy::new("sheet1"), explicit)
 }
 
 /// Mount a spreadsheet into `selector` with host-supplied options (Phase 7).
@@ -95,9 +94,15 @@ pub fn mount(selector: &str, data_json: Option<String>) -> Result<(), JsValue> {
 ///   - `mode`: `"normal"` | `"edit"` | `"view-only"` (default: `"edit"`)
 ///   - `show_grid`, `show_toolbar`, `show_bottom_bar`, `show_context_menu`:
 ///     booleans (default: all true)
+///   - `persist`: restore and write `localStorage` (default: only `#zedsheet`)
+///   - `max_array_cells` / `maxArrayCells`: dynamic-array cell ceiling
+///     (default: 20_000)
 ///
-/// Pass `data_json` as `null` / `undefined` / empty for a blank sheet; the
-/// same restore-from-`localStorage` path as `mount` runs after seeding.
+/// Pass `data_json` as `null` / `undefined` / empty for a blank sheet.
+/// `localStorage` restore is opt-in: set `persist: true`. The demo selector
+/// `#zedsheet` still restores when `persist` is omitted (review M3).
+/// `max_array_cells` (or `maxArrayCells`) caps `SEQUENCE` / `RANDARRAY` /
+/// `MAKEARRAY` (default 20_000; review M2).
 ///
 /// Throws a catchable JS error when no element matches `selector`.
 ///
@@ -114,6 +119,7 @@ pub fn mount_with_options(
     data_json: Option<String>,
 ) -> Result<(), JsValue> {
     let options = parse_options(&options_js);
+    apply_host_array_cap(&options);
     let explicit = data_json.filter(|j| !j.trim().is_empty());
     finish_mount(selector, options, DataProxy::new("sheet1"), explicit)
 }
@@ -154,13 +160,54 @@ fn parse_options(options_js: &JsValue) -> Options {
             .ok()
             .and_then(|v| v.as_bool())
             .unwrap_or(options.show_context_menu);
+    if let Ok(v) = js_sys::Reflect::get(options_js, &JsValue::from_str("persist")) {
+        if let Some(b) = v.as_bool() {
+            options.persist = Some(b);
+        }
+    }
+    let max = js_sys::Reflect::get(options_js, &JsValue::from_str("max_array_cells"))
+        .ok()
+        .filter(|v| !v.is_undefined() && !v.is_null())
+        .or_else(|| js_sys::Reflect::get(options_js, &JsValue::from_str("maxArrayCells")).ok());
+    if let Some(v) = max.and_then(|v| v.as_f64()) {
+        if v.is_finite() && v >= 1.0 {
+            options.max_array_cells = Some(v as usize);
+        }
+    }
     options
 }
 
+/// `true` when this mount should restore and keep writing `localStorage`.
+/// Omitted `persist` restores only the standalone demo (`#zedsheet`).
+fn local_persist_enabled(selector: &str, options: &Options) -> bool {
+    options.persist.unwrap_or(selector == "#zedsheet")
+}
+
+fn apply_host_array_cap(options: &Options) {
+    let cap = options
+        .max_array_cells
+        .map(core::formula_cache::clamp_array_cap)
+        .unwrap_or(core::formula_cache::DEFAULT_MAX_ARRAY_CELLS);
+    core::formula_cache::set_host_max_array_cells(cap);
+}
+
+/// Drop decoded images held for a mount.
+///
+/// `unmount` is not on this branch (PR #63). When it lands it should call
+/// this so a torn-down workbook does not keep `<img>` elements and their
+/// load closures. Remounting a selector calls it too. The cache is
+/// process-global; the next paint fetches allowed URLs again.
+pub(crate) fn release_mount_resources(selector: &str) {
+    let _ = selector;
+    zedsheet::image_loader::clear();
+}
+
 /// Mount `initial` into `selector`, then restore the workbook from host-provided
-/// `explicit` JSON, or failing that a previous `localStorage` snapshot — all
-/// before arming persistence, so the initial render can't overwrite saved data
-/// before it has been read back (issue #20).
+/// `explicit` JSON, or — when local persistence is enabled — a previous
+/// `localStorage` snapshot. Restore runs before arming persistence, so the
+/// initial render can't overwrite saved data before it has been read back
+/// (issue #20). Host mounts leave `localStorage` alone unless `persist: true`
+/// (the demo selector `#zedsheet` is the exception).
 ///
 /// Fails with a JS error when `selector` matches nothing, instead of
 /// panicking inside `ZedSheet::new` and aborting the WASM instance.
@@ -177,7 +224,14 @@ fn finish_mount(
     }
     // Capture any restore payload BEFORE building: the initial render's sync
     // runs while persistence is still disarmed.
-    let restore = explicit.or_else(|| persist::load_saved(selector));
+    let persist_local = local_persist_enabled(selector, &options);
+    let restore = explicit.or_else(|| {
+        if persist_local {
+            persist::load_saved(selector)
+        } else {
+            None
+        }
+    });
     mount_into(selector, options, initial);
     if let Some(json) = &restore {
         // Clone the closure out before invoking (host re-entrancy: the
@@ -192,11 +246,16 @@ fn finish_mount(
     if let Some(get) = current {
         persist::seed_baseline(selector, &get());
     }
-    persist::arm(selector);
+    // Always arm notifications. `persist_local` gates the localStorage write.
+    persist::arm(selector, persist_local);
     Ok(())
 }
 
 fn mount_into(selector: &str, options: Options, data: DataProxy) {
+    let replacing = MOUNTS.with(|m| m.borrow().contains_key(selector));
+    if replacing {
+        release_mount_resources(selector);
+    }
     let sheet = ZedSheet::new(selector, options, data);
     // Stash the get/load closures and the sheet registry (for read-only, issue
     // #24) so JS callers can drive the workbook after `ZedSheet` is forgotten.
@@ -311,12 +370,40 @@ pub fn on_change(selector: &str, callback: js_sys::Function) {
     persist::set_on_change(selector, Some(callback));
 }
 
+/// Register a callback invoked with a short message when a `localStorage`
+/// write fails (workbook snapshot or recent-files list). Quota errors used
+/// to be swallowed (review M4).
+#[wasm_bindgen]
+pub fn on_storage_error(selector: &str, callback: js_sys::Function) {
+    persist::set_on_storage_error(selector, Some(callback));
+}
+
+/// Set the `SEQUENCE` / `RANDARRAY` / `MAKEARRAY` cell ceiling for every
+/// sheet in the mounted workbook (review M2). Values are clamped to
+/// 1..=1_000_000. The default is 20_000. Later sheets created in this
+/// context inherit the same ceiling.
+#[wasm_bindgen]
+pub fn set_max_array_cells(selector: &str, max_cells: u32) {
+    let cap = core::formula_cache::clamp_array_cap(max_cells as usize);
+    core::formula_cache::set_host_max_array_cells(cap);
+    MOUNTS.with(|m| {
+        if let Some(h) = m.borrow().get(selector) {
+            if let Some(sheets) = &h.sheets {
+                for d in sheets.borrow_mut().iter_mut() {
+                    d.set_max_array_cells(cap);
+                }
+            }
+        }
+    });
+}
+
 /// Return the recent-files list (Phase 5.4) for this mount, newest
-/// first. Each entry is `{ name, json, timestamp_ms }`; the host can
-/// restore one with `load_data(selector, entry.json)`. The list is
-/// stored in `localStorage` and capped at 10 entries per mount. The
-/// host is responsible for *pushing* entries — typically after a
-/// file load or save.
+/// first. Each entry is `{ name, handle, bytes, timestamp_ms }`.
+/// `handle` is a fingerprint of the workbook JSON the host passed to
+/// `push_recent_file`; the list does not store that JSON. Keep the
+/// bytes in IndexedDB (or elsewhere) under `handle` and restore with
+/// `load_data`. Capped at 10 metadata entries per mount. A failed
+/// `localStorage` write is reported through `on_storage_error`.
 #[wasm_bindgen]
 pub fn get_recent_files(selector: &str) -> js_sys::Array {
     let list = persist::get_recent_files(selector);
@@ -324,7 +411,8 @@ pub fn get_recent_files(selector: &str) -> js_sys::Array {
     for (i, f) in list.iter().enumerate() {
         let obj = js_sys::Object::new();
         let _ = js_sys::Reflect::set(&obj, &"name".into(), &f.name.clone().into());
-        let _ = js_sys::Reflect::set(&obj, &"json".into(), &f.json.clone().into());
+        let _ = js_sys::Reflect::set(&obj, &"handle".into(), &f.handle.clone().into());
+        let _ = js_sys::Reflect::set(&obj, &"bytes".into(), &JsValue::from_f64(f.bytes as f64));
         let _ = js_sys::Reflect::set(
             &obj,
             &"timestamp_ms".into(),
@@ -337,8 +425,10 @@ pub fn get_recent_files(selector: &str) -> js_sys::Array {
 
 /// Append a file to the recent-files list (Phase 5.4). If a file
 /// with the same `name` already exists, it moves to the front
-/// (newest). Pass `Date.now()` from JS for `timestamp_ms`. No-op on
-/// empty names or unavailable localStorage.
+/// (newest). Pass `Date.now()` from JS for `timestamp_ms`. `json` is
+/// fingerprinted and measured; it is not written to `localStorage`.
+/// No-op on empty names or unavailable localStorage. Quota failures
+/// are reported through `on_storage_error`.
 #[wasm_bindgen]
 pub fn push_recent_file(selector: &str, name: &str, json: &str, timestamp_ms: f64) {
     persist::push_recent_file(selector, name, json, timestamp_ms.max(0.0) as u64);
@@ -569,6 +659,21 @@ mod tests {
         assert!(options.show_toolbar);
         assert!(options.show_bottom_bar);
         assert!(options.show_context_menu);
+        assert_eq!(options.persist, None);
+        assert_eq!(options.max_array_cells, None);
+    }
+
+    #[test]
+    fn local_persist_is_opt_in_except_for_the_demo() {
+        let options = Options::default();
+        assert!(!local_persist_enabled("#my-grid", &options));
+        assert!(local_persist_enabled("#zedsheet", &options));
+        let mut on = options.clone();
+        on.persist = Some(true);
+        assert!(local_persist_enabled("#my-grid", &on));
+        let mut off = options.clone();
+        off.persist = Some(false);
+        assert!(!local_persist_enabled("#zedsheet", &off));
     }
 
     /// Build a MountHandle with dummy closures (host-testable — every field
@@ -731,6 +836,20 @@ mod tests {
             assert_eq!(options.mode, Mode::Edit);
             let options = parse_options(&JsValue::from_f64(42.0));
             assert_eq!(options.mode, Mode::Edit);
+        }
+
+        #[test]
+        fn parse_options_reads_persist_and_array_cap() {
+            let obj = js_sys::Object::new();
+            let _ = js_sys::Reflect::set(&obj, &JsValue::from_str("persist"), &JsValue::TRUE);
+            let _ = js_sys::Reflect::set(
+                &obj,
+                &JsValue::from_str("maxArrayCells"),
+                &JsValue::from_f64(10_000.0),
+            );
+            let options = parse_options(&obj.into());
+            assert_eq!(options.persist, Some(true));
+            assert_eq!(options.max_array_cells, Some(10_000));
         }
     }
 }

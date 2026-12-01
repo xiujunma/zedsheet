@@ -156,6 +156,13 @@ pub(crate) fn wire_image_modal(
             show_image_error(&modal_for_apply, "URL is required.");
             return;
         }
+        if !crate::zedsheet::image_loader::is_allowed_image_url(&url) {
+            show_image_error(
+                &modal_for_apply,
+                "Use an https URL or a same-origin path (for example /images/cat.png).",
+            );
+            return;
+        }
         if anchor.is_empty() {
             show_image_error(&modal_for_apply, "Anchor cell is required (e.g. A1).");
             return;

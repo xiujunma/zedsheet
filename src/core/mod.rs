@@ -9,6 +9,7 @@ pub mod csv;
 pub mod data_proxy;
 pub mod date;
 pub mod format;
+pub mod formula_cache;
 pub mod helper;
 pub mod html_util;
 pub mod image;
