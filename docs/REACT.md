@@ -73,23 +73,25 @@ formulas, multi-sheet tabs, …).
 
 ```ts
 import init, {
-  mount,                              // mount(selector, dataJson?)
+  mount, unmount,                     // mount / tear down a workbook
   get_data, load_data,                // workbook JSON: snapshot / restore
   on_change,                          // change callback (autosave, sync, …)
   export_csv, import_csv,             // active sheet ⇄ CSV text
   export_xlsx, import_xlsx,           // whole workbook ⇄ .xlsx bytes
-  setSheetReadOnly, isSheetReadOnly,  // lock / query a sheet by name
+  setSheetReadOnly, isSheetReadOnly,  // lock / query a sheet (per mount)
 } from "zedsheet";
 
 await init();                              // load the wasm (call once)
 mount("#my-grid");                         // blank sheet (pass JSON to seed)
 on_change("#my-grid", (json) => { ... });  // fires after every edit
+setSheetReadOnly("#my-grid", "sheet1", true);
+unmount("#my-grid");                       // drop listeners + chrome (React cleanup)
 ```
 
-Every function takes the mounted container's CSS selector, except
-`setSheetReadOnly` / `isSheetReadOnly`, which take a sheet name. `mount`
-accepts x-spreadsheet-format JSON (a single sheet object or an array of
-sheets); `get_data` returns the same format.
+Every function takes the mounted container's CSS selector (including
+`setSheetReadOnly` / `isSheetReadOnly`, which also take a sheet name).
+`mount` accepts x-spreadsheet-format JSON (a single sheet object or an
+array of sheets); `get_data` returns the same format.
 
 ## Bundler notes
 

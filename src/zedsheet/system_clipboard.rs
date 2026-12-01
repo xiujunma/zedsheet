@@ -101,11 +101,7 @@ fn install_copy(
         let _ = dt.set_data("text/html", &payload.1);
         ce.prevent_default();
     });
-    let _ = document().add_event_listener_with_callback(
-        if is_cut { "cut" } else { "copy" },
-        cb.as_ref().unchecked_ref(),
-    );
-    cb.forget();
+    crate::teardown::listen_document(if is_cut { "cut" } else { "copy" }, cb);
 }
 
 /// Register the `paste` listener.
@@ -169,8 +165,7 @@ fn install_paste(
         ce.prevent_default();
         sync();
     });
-    let _ = document().add_event_listener_with_callback("paste", cb.as_ref().unchecked_ref());
-    cb.forget();
+    crate::teardown::listen_document("paste", cb);
 }
 
 /// Whether the grid canvas currently owns focus (and no cell editor is open),
