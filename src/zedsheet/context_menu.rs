@@ -576,9 +576,6 @@ pub(crate) fn wire_context_menu(
                 .style()
                 .set_property("display", "none");
         });
-        window()
-            .add_event_listener_with_callback("mousedown", cb.as_ref().unchecked_ref())
-            .unwrap();
-        cb.forget();
+        crate::teardown::listen_window("mousedown", cb);
     }
 }

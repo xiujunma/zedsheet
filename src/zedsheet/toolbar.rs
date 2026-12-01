@@ -242,10 +242,7 @@ pub(crate) fn wire_palette(
             }
             hide_palette(&palette);
         });
-        window()
-            .add_event_listener_with_callback("mousedown", cb.as_ref().unchecked_ref())
-            .unwrap();
-        cb.forget();
+        crate::teardown::listen_window("mousedown", cb);
     }
 }
 
@@ -302,10 +299,7 @@ pub(crate) fn close_on_outside_click(menu: web_sys::Element) {
         }
         hide_palette(&menu);
     });
-    window()
-        .add_event_listener_with_callback("mousedown", cb.as_ref().unchecked_ref())
-        .unwrap();
-    cb.forget();
+    crate::teardown::listen_window("mousedown", cb);
 }
 
 /// Wire the borders dropdown: a row applies that border mode to the selection.
@@ -576,9 +570,6 @@ pub(crate) fn wire_dropdown(
             }
             hide_palette(&menu);
         });
-        window()
-            .add_event_listener_with_callback("mousedown", cb.as_ref().unchecked_ref())
-            .unwrap();
-        cb.forget();
+        crate::teardown::listen_window("mousedown", cb);
     }
 }

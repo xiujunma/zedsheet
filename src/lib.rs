@@ -20,6 +20,7 @@ mod formula;
 mod idb_persist;
 mod persist;
 mod renderer;
+mod teardown;
 mod zedsheet;
 
 use component::options::{Mode, Options};
@@ -31,7 +32,8 @@ use zedsheet::{ActiveSheetFn, GetDataFn, LoadDataFn, ZedSheet};
 /// closures backing the public JS API (issue #20), the sheet registry used
 /// to toggle per-sheet read-only mode (issue #24), and the active Mode so
 /// `load_data` can re-apply view-only read-only after a workbook swap
-/// (Phase 7).
+/// (Phase 7). Event Closures live in the per-mount teardown bag (C1) so
+/// we no longer `mem::forget` the `ZedSheet`.
 struct MountHandle {
     get_data: GetDataFn,
     load_data: LoadDataFn,
@@ -197,11 +199,17 @@ fn finish_mount(
 }
 
 fn mount_into(selector: &str, options: Options, data: DataProxy) {
+    // Remount of the same selector: tear down the previous instance first
+    // so window/document listeners and body chrome don't stack (C1).
+    if MOUNTS.with(|m| m.borrow().contains_key(selector)) {
+        unmount(selector);
+    }
     let sheet = ZedSheet::new(selector, options, data);
     // Stash the get/load closures and the sheet registry (for read-only, issue
-    // #24) so JS callers can drive the workbook after `ZedSheet` is forgotten.
-    // The Mode is captured so `load_data` can re-apply view-only read-only
-    // after a workbook swap (Phase 7).
+    // #24) so JS callers can drive the workbook. The `ZedSheet` value itself
+    // is dropped at the end of this function — its Rc clones live on in the
+    // handle and in event Closures retained by the teardown bag (C1). No
+    // `mem::forget`.
     let mode = sheet.mode();
     let handle = MountHandle {
         get_data: sheet.get_data_fn(),
@@ -213,18 +221,39 @@ fn mount_into(selector: &str, options: Options, data: DataProxy) {
     MOUNTS.with(|m| {
         m.borrow_mut().insert(selector.to_string(), handle);
     });
-    std::mem::forget(sheet);
+}
+
+/// Tear down a mounted workbook (C1). Removes body-appended chrome, drops
+/// window/document listeners registered during mount, clears `MOUNTS` /
+/// persist / IDB state for this selector, clears the mount target's DOM,
+/// and drops retained Closures. No-op for an unknown selector.
+///
+/// ```js
+/// unmount("#my-grid");
+/// ```
+#[wasm_bindgen]
+pub fn unmount(selector: &str) {
+    // Drop the mount handle first so API closures release their Rc clones
+    // before (or as) the teardown bag drops event Closures.
+    let _ = MOUNTS.with(|m| m.borrow_mut().remove(selector));
+    teardown::destroy(selector);
+    persist::clear(selector);
+    idb_persist::disable_idb_persist(selector);
+    zedsheet::image_loader::clear();
+    if let Some(el) = document().query_selector(selector).ok().flatten() {
+        el.set_inner_html("");
+    }
 }
 
 /// Put the sheet named `name` into read-only mode (`true`) or unlock it
-/// (`false`). Applies to every mounted workbook that has a sheet with this
-/// name; unknown names are silently ignored (issue #24).
+/// (`false`) within the workbook mounted at `selector`. Unknown selectors
+/// or sheet names are silently ignored (issue #24 / H4).
 #[wasm_bindgen]
 #[allow(non_snake_case)]
-pub fn setSheetReadOnly(name: &str, read_only: bool) {
+pub fn setSheetReadOnly(selector: &str, name: &str, read_only: bool) {
     let upper = name.to_uppercase();
     MOUNTS.with(|m| {
-        for h in m.borrow().values() {
+        if let Some(h) = m.borrow().get(selector) {
             if let Some(sheets) = &h.sheets {
                 for d in sheets.borrow_mut().iter_mut() {
                     if d.name.to_uppercase() == upper {
@@ -236,14 +265,15 @@ pub fn setSheetReadOnly(name: &str, read_only: bool) {
     });
 }
 
-/// Read whether a sheet named `name` is in read-only mode (in any mounted
-/// workbook). Returns `false` for unknown names (issue #24).
+/// Read whether a sheet named `name` is in read-only mode in the workbook
+/// mounted at `selector`. Returns `false` for unknown selectors/names
+/// (issue #24 / H4).
 #[wasm_bindgen]
 #[allow(non_snake_case)]
-pub fn isSheetReadOnly(name: &str) -> bool {
+pub fn isSheetReadOnly(selector: &str, name: &str) -> bool {
     let upper = name.to_uppercase();
     MOUNTS.with(|m| {
-        m.borrow().values().any(|h| {
+        m.borrow().get(selector).is_some_and(|h| {
             h.sheets.as_ref().is_some_and(|sheets| {
                 sheets
                     .borrow()
