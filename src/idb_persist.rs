@@ -1,4 +1,4 @@
-//! IndexedDB-backed persistence (Phase 5.7 / BACKLOG §4).
+//! IndexedDB-backed persistence (Phase 5.7 / BACKLOG §4 / H2).
 //!
 //! localStorage is 5–10 MB per origin; IndexedDB gives GBs of
 //! room for large workbooks. This module exposes a small
@@ -8,78 +8,72 @@
 //! The Rust side doesn't implement the actual IDB write —
 //! `web-sys` 0.3 doesn't expose IndexedDB types and a
 //! purpose-built crate (`idb`, `indexed_db_futures`) would
-//! be a new dep. Instead the Rust side just:
+//! be a new dep. Instead the Rust side:
 //!
 //! - Tracks the per-mount debounce config (db / store / delay
 //!   / last-saved value) in a thread-local map.
 //! - On every `note_change`, compares the new JSON against
-//!   the last-saved value; if they differ, schedules a
-//!   `setTimeout` via the JS API that calls a host-supplied
-//!   callback. The host's callback does the actual `indexedDB`
-//!   work and reports back via `idb_persist_done`.
-//!
-//! The host wires it up like this:
+//!   the last-saved value; if they differ, schedules a real
+//!   `setTimeout` using `debounce_ms`.
+//! - When the timer fires, calls the host `save_fn` via a Rust
+//!   `Closure` (not a broken free-var JS string), then marks
+//!   completion with `idb_persist_done` from the Promise `.then`.
 //!
 //! ```js
-//! import { enableIdbPersist } from "./your-glue.js";
-//! enableIdbPersist({
-//!     selector: "#my-grid",
-//!     dbName: "zedsheet",
-//!     storeName: "workbooks",
-//!     debounceMs: 500,
-//!     save: async (key, value) => {
-//!         // Use any IDB wrapper you like (idb, native, …).
-//!         await openMyDb().put(storeName, value, key);
-//!     },
-//!     load: async (key) => openMyDb().get(storeName, key),
-//! });
-//! zedsheet.mount("#my-grid", {});
+//! import { enable_idb_persist } from "zedsheet";
+//! enable_idb_persist(
+//!   "#my-grid", "zedsheet", "workbooks", 500,
+//!   async (selector, db, store, key, value) => { /* IDB put */ },
+//!   async (selector, db, store, key) => { /* IDB get */ },
+//! );
+//! // The engine calls idb_persist_done when the save Promise resolves;
+//! // hosts may still call it manually if they prefer.
 //! ```
-//!
-//! From then on, every workbook change is debounced + flushed
-//! through the host's `save` callback, and the same callback
-//! reads via `load` on mount.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 
+use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 
 /// Per-mount IDB config the host registers.
-#[derive(Default)]
 struct MountIdbConfig {
-    /// DB name (e.g. "zedsheet").
     db_name: String,
-    /// Object store name (e.g. "workbooks").
     store_name: String,
-    /// Debounce window in milliseconds.
     debounce_ms: u32,
-    /// Last value that was flushed to the host. The debounce
-    /// timer is skipped when the new JSON matches this — so
-    /// repeated no-op changes don't trigger saves.
+    /// Last value confirmed saved via `idb_persist_done`.
     last_json: Option<String>,
-    /// The active debounce timer (a JS `setTimeout` return).
-    /// Reset every time a new change comes in within the
-    /// debounce window.
-    pending: Option<JsValue>,
-    /// The host's `save` function. Signature:
-    /// `(selector, dbName, storeName, key, value) => Promise`.
+    /// Latest JSON waiting to flush (coalesced inside the debounce window).
+    pending_json: Option<String>,
+    /// Active `setTimeout` handle.
+    timer_id: Option<i32>,
+    /// Closure backing the active timer.
+    timer_cb: Option<Closure<dyn FnMut()>>,
     save_fn: Option<js_sys::Function>,
-    /// The host's `load` function. Signature:
-    /// `(selector, dbName, storeName, key) => Promise<value>`.
     load_fn: Option<js_sys::Function>,
+}
+
+impl Default for MountIdbConfig {
+    fn default() -> Self {
+        Self {
+            db_name: String::new(),
+            store_name: String::new(),
+            debounce_ms: 0,
+            last_json: None,
+            pending_json: None,
+            timer_id: None,
+            timer_cb: None,
+            save_fn: None,
+            load_fn: None,
+        }
+    }
 }
 
 thread_local! {
     static IDB: RefCell<HashMap<String, MountIdbConfig>> = RefCell::new(HashMap::new());
 }
 
-/// Host wiring entry point. Registers the per-mount debounced
-/// IDB writer. `save_fn` / `load_fn` are the host's IDB
-/// callbacks; both are passed the `selector`, the db + store
-/// names, and a `key` (the mount selector). They return
-/// Promises. Internal helper — the `#[wasm_bindgen]` wrapper
-/// lives in `lib.rs` so we get one JS export, not two.
+/// Register the per-mount debounced IDB writer.
 pub(crate) fn enable_idb_persist(
     selector: &str,
     db_name: &str,
@@ -88,6 +82,7 @@ pub(crate) fn enable_idb_persist(
     save_fn: js_sys::Function,
     load_fn: js_sys::Function,
 ) {
+    clear_timer(selector);
     IDB.with(|m| {
         m.borrow_mut().insert(
             selector.to_string(),
@@ -103,9 +98,7 @@ pub(crate) fn enable_idb_persist(
     });
 }
 
-/// Host tells us the most recent save completed. Lets the
-/// debounce loop reset `last_json` so the next real change
-/// fires a save instead of being skipped as a no-op.
+/// Mark a save complete so the next real change re-fires.
 pub(crate) fn idb_persist_done(selector: &str, json: &str) {
     IDB.with(|m| {
         if let Some(cfg) = m.borrow_mut().get_mut(selector) {
@@ -114,112 +107,167 @@ pub(crate) fn idb_persist_done(selector: &str, json: &str) {
     });
 }
 
-/// Disable IDB persistence for a mount (the host calls this
-/// on teardown). Internal helper — the `#[wasm_bindgen]`
-/// wrapper lives in `lib.rs` so we get one JS export, not two.
+/// Disable IDB persistence for a mount (teardown / unmount).
 pub(crate) fn disable_idb_persist(selector: &str) {
+    clear_timer(selector);
     IDB.with(|m| {
         m.borrow_mut().remove(selector);
     });
 }
 
-/// Pure dedup check: returns true if the dedup baseline was
-/// updated (a real save should be scheduled) and false if the
-/// value matched the last-saved JSON. Updates `last_json`
-/// whenever it returns true so the next call with the same
-/// value is a no-op. Host-testable: no JS / spawn_local
-/// involved.
-/// Pure dedup check on a config: returns true if the
-/// dedup baseline was updated (a real save should be
-/// scheduled) and false if the value matched the last-saved
-/// JSON. Updates `last_json` whenever it returns true so
-/// the next call with the same value is a no-op. Host-testable
-/// so the dedup logic can be exercised without a JS host.
-fn config_should_save(cfg: &mut MountIdbConfig, json: &str) -> bool {
-    if cfg.last_json.as_deref() == Some(json) {
+fn clear_timer(selector: &str) {
+    IDB.with(|m| {
+        if let Some(cfg) = m.borrow_mut().get_mut(selector) {
+            if let Some(id) = cfg.timer_id.take() {
+                if let Some(w) = web_sys::window() {
+                    let _ = w.clear_timeout_with_handle(id);
+                }
+            }
+            cfg.timer_cb = None;
+        }
+    });
+}
+
+/// True when `json` differs from the last successfully saved value.
+fn config_needs_save(cfg: &MountIdbConfig, json: &str) -> bool {
+    cfg.last_json.as_deref() != Some(json)
+}
+
+/// Schedule a debounced save. Returns `true` when a timer was (re)armed.
+pub(crate) fn maybe_save_to_idb(selector: &str, json: &str) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (selector, json);
         return false;
     }
-    cfg.last_json = Some(json.to_string());
+    #[cfg(target_arch = "wasm32")]
+    {
+        maybe_save_to_idb_wasm(selector, json)
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn maybe_save_to_idb_wasm(selector: &str, json: &str) -> bool {
+    let debounce_ms = IDB.with(|m| {
+        let mut map = m.borrow_mut();
+        let cfg = map.get_mut(selector)?;
+        if !config_needs_save(cfg, json) {
+            return None;
+        }
+        cfg.pending_json = Some(json.to_string());
+        if let Some(id) = cfg.timer_id.take() {
+            if let Some(w) = web_sys::window() {
+                let _ = w.clear_timeout_with_handle(id);
+            }
+        }
+        cfg.timer_cb = None;
+        Some(cfg.debounce_ms)
+    });
+    let Some(debounce_ms) = debounce_ms else {
+        return false;
+    };
+
+    let sel = selector.to_string();
+    let cb = Closure::once(Box::new(move || {
+        flush_idb_save(&sel);
+    }) as Box<dyn FnMut()>);
+
+    let handle = match web_sys::window() {
+        Some(w) => w
+            .set_timeout_with_callback_and_timeout_and_arguments_0(
+                cb.as_ref().unchecked_ref(),
+                debounce_ms as i32,
+            )
+            .ok(),
+        None => None,
+    };
+
+    IDB.with(|m| {
+        if let Some(cfg) = m.borrow_mut().get_mut(selector) {
+            cfg.timer_id = handle;
+            cfg.timer_cb = Some(cb);
+        }
+    });
     true
 }
 
-fn idb_should_save(selector: &str, json: &str) -> bool {
-    IDB.with(|m| {
-        let mut map = m.borrow_mut();
-        map.get_mut(selector)
-            .map(|cfg| config_should_save(cfg, json))
-            .unwrap_or(false)
-    })
-}
-
-/// Schedule a debounced save. Called from the persist
-/// pipeline when armed and the JSON differs. Returns `true`
-/// when a save was scheduled, `false` when the mount has no
-/// IDB config (or the value is unchanged). Fire-and-forget:
-/// any error in the host's `save_fn` shows up in the console
-/// but never panics the engine.
+/// Invoke the host `save_fn` and call `idb_persist_done` when it resolves.
 #[cfg(target_arch = "wasm32")]
-pub(crate) fn maybe_save_to_idb(selector: &str, json: &str) -> bool {
-    if !idb_should_save(selector, json) {
-        return false;
-    }
-    let (save_fn, key, db, store) = IDB.with(|m| {
-        let map = m.borrow();
-        let cfg = map.get(selector).unwrap();
-        (
-            cfg.save_fn.clone().unwrap(),
-            selector.to_string(),
+fn flush_idb_save(selector: &str) {
+    let prepared = IDB.with(|m| {
+        let mut map = m.borrow_mut();
+        let cfg = map.get_mut(selector)?;
+        cfg.timer_id = None;
+        cfg.timer_cb = None;
+        let json = cfg.pending_json.clone()?;
+        if cfg.last_json.as_deref() == Some(json.as_str()) {
+            return None;
+        }
+        Some((
+            cfg.save_fn.clone()?,
             cfg.db_name.clone(),
             cfg.store_name.clone(),
-        )
+            json,
+        ))
     });
+    let Some((save_fn, db, store, json)) = prepared else {
+        return;
+    };
 
-    // Schedule via the JS setTimeout. We pass the callback as
-    // a `Function` and let `spawn_local` drive the promise
-    // it returns.
-    let key_js = JsValue::from_str(&key);
+    let sel_js = JsValue::from_str(selector);
     let db_js = JsValue::from_str(&db);
     let store_js = JsValue::from_str(&store);
-    let json_js = JsValue::from_str(json);
-    let save_fn_for_call = save_fn.clone();
-    let cb = js_sys::Function::new_with_args(
-        "selector, db, store, key, value",
-        r#"
-            const p = saveFn(selector, db, store, key, value);
-            if (p && typeof p.then === 'function') {
-                p.then(() => {
-                    // Tell the engine the save completed so the
-                    // next real change fires a save instead of
-                    // being deduped.
-                    if (typeof globalThis.__zedsheet_idb_done === 'function') {
-                        globalThis.__zedsheet_idb_done(selector, value);
-                    }
-                }).catch((e) => {
-                    console.warn('zedsheet: IDB save failed', e);
-                });
-            }
-        "#,
+    let key_js = JsValue::from_str(selector);
+    let json_js = JsValue::from_str(&json);
+
+    let result = save_fn.call5(
+        &JsValue::NULL,
+        &sel_js,
+        &db_js,
+        &store_js,
+        &key_js,
+        &json_js,
     );
-    let _ = js_sys::Reflect::set(&cb, &JsValue::from_str("saveFn"), save_fn_for_call.as_ref());
-    let _ = cb.bind0(&JsValue::NULL);
-    wasm_bindgen_futures::spawn_local(async move {
-        let _ = cb.apply(
-            &JsValue::NULL,
-            &js_sys::Array::of5(&key_js, &db_js, &store_js, &key_js, &json_js),
-        );
-    });
-    true
+
+    let Ok(result) = result else {
+        web_sys::console::warn_1(&JsValue::from_str(
+            "zedsheet: IDB save_fn threw before returning a Promise",
+        ));
+        return;
+    };
+
+    // If the host returned a thenable, attach success/failure handlers.
+    // On resolve we call idb_persist_done ourselves so hosts don't have
+    // to remember the handshake (and the old `__zedsheet_idb_done` path
+    // is no longer required).
+    let promise = match result.dyn_into::<js_sys::Promise>() {
+        Ok(p) => p,
+        Err(_) => {
+            // Non-Promise return: treat as already complete.
+            idb_persist_done(selector, &json);
+            return;
+        }
+    };
+
+    let sel_done = selector.to_string();
+    let json_done = json.clone();
+    let on_ok = Closure::once(Box::new(move |_v: JsValue| {
+        idb_persist_done(&sel_done, &json_done);
+    }) as Box<dyn FnMut(JsValue)>);
+    let on_err = Closure::once(Box::new(move |e: JsValue| {
+        web_sys::console::warn_2(&JsValue::from_str("zedsheet: IDB save failed"), &e);
+    }) as Box<dyn FnMut(JsValue)>);
+
+    let _ = promise.then2(&on_ok, &on_err);
+    // Keep the then-closures alive until the Promise settles. We can't
+    // tie them to a mount bag easily from an async flush, so forget —
+    // they run once and free their captures after.
+    on_ok.forget();
+    on_err.forget();
 }
 
-/// Load the saved JSON for this mount via the host's
-/// `load_fn`. Returns `None` if the mount has no IDB config,
-/// the load function is missing, or the load returns
-/// nothing.
+/// Load the saved JSON for this mount via the host's `load_fn`.
 pub async fn load_via_idb(selector: &str) -> Option<String> {
-    // Drop the borrow before the await point so the Ref<'_,
-    // HashMap<…>>'s lifetime doesn't outlive the closure's
-    // scope (rustc can't prove the lock is released when the
-    // async block suspends on `.await`).
     let (load_fn, db, store) = IDB.with(|m| {
         let map = m.borrow();
         let cfg = map.get(selector)?;
@@ -241,10 +289,7 @@ pub async fn load_via_idb(selector: &str) -> Option<String> {
             &key_js,
         )
         .ok()?;
-    let promise: js_sys::Promise = promise
-        .dyn_into()
-        .map_err(|_| JsValue::from_str("load_fn must return a Promise"))
-        .ok()?;
+    let promise: js_sys::Promise = promise.dyn_into().ok()?;
     let value = wasm_bindgen_futures::JsFuture::from(promise).await.ok()?;
     value.as_string()
 }
@@ -253,67 +298,44 @@ pub async fn load_via_idb(selector: &str) -> Option<String> {
 mod tests {
     use super::*;
 
-    /// Build a test config that has the wasm-only `save_fn` /
-    /// `load_fn` fields stubbed. The dedup helper under test
-    /// only touches `last_json`, so the stubs never get called.
-    fn make_config() -> MountIdbConfig {
+    fn make_config(last: Option<&str>) -> MountIdbConfig {
         MountIdbConfig {
             db_name: "test-db".into(),
             store_name: "test-store".into(),
-            debounce_ms: 0,
-            last_json: None,
-            pending: None,
-            save_fn: None,
-            load_fn: None,
+            debounce_ms: 250,
+            last_json: last.map(str::to_string),
+            ..Default::default()
         }
     }
 
     #[test]
-    fn dedup_first_call_updates_baseline() {
-        // Empty baseline: any value should be flagged as "needs save".
-        let mut cfg = make_config();
-        assert!(config_should_save(&mut cfg, "first"));
-        assert_eq!(cfg.last_json.as_deref(), Some("first"));
+    fn needs_save_when_baseline_empty() {
+        let cfg = make_config(None);
+        assert!(config_needs_save(&cfg, "first"));
     }
 
     #[test]
-    fn dedup_same_value_is_noop() {
-        // After the first save, the same value is a no-op so we
-        // don't re-fire on every no-op sync (e.g. selection moves).
-        let mut cfg = make_config();
-        assert!(config_should_save(&mut cfg, "abc"));
-        assert!(!config_should_save(&mut cfg, "abc"));
-        assert!(!config_should_save(&mut cfg, "abc"));
-        assert_eq!(cfg.last_json.as_deref(), Some("abc"));
+    fn needs_save_skips_same_value() {
+        let cfg = make_config(Some("abc"));
+        assert!(!config_needs_save(&cfg, "abc"));
+        assert!(config_needs_save(&cfg, "abd"));
     }
 
     #[test]
-    fn dedup_real_change_re_fires() {
-        // A different value after a saved one should re-fire.
-        let mut cfg = make_config();
-        assert!(config_should_save(&mut cfg, "v1"));
-        assert!(!config_should_save(&mut cfg, "v1"));
-        assert!(config_should_save(&mut cfg, "v2"));
-        assert!(!config_should_save(&mut cfg, "v2"));
-        assert!(config_should_save(&mut cfg, "v3"));
-        assert_eq!(cfg.last_json.as_deref(), Some("v3"));
+    fn done_then_same_value_is_noop() {
+        let mut cfg = make_config(None);
+        assert!(config_needs_save(&cfg, "a"));
+        cfg.last_json = Some("a".into()); // simulates idb_persist_done
+        assert!(!config_needs_save(&cfg, "a"));
+        assert!(config_needs_save(&cfg, "b"));
     }
 
     #[test]
-    fn idb_persist_done_resets_dedup_baseline() {
-        // End-to-end: after the host reports a save completed
-        // (idb_persist_done), the next real change should
-        // re-fire. Without that reset the dedup would
-        // permanently suppress every subsequent change.
-        let mut cfg = make_config();
-        // 1. Initial save: dedup updated.
-        assert!(config_should_save(&mut cfg, "a"));
-        // 2. Same value: no-op.
-        assert!(!config_should_save(&mut cfg, "a"));
-        // 3. Host reports save completed (resets dedup via a
-        //    manual update — see host wiring).
-        cfg.last_json = None;
-        // 4. Real change: should re-fire.
-        assert!(config_should_save(&mut cfg, "b"));
+    fn debounce_ms_is_stored_on_enable_shape() {
+        // Pin the config field the wasm path reads for setTimeout delay.
+        let cfg = make_config(None);
+        assert_eq!(cfg.debounce_ms, 250);
+        assert!(cfg.pending_json.is_none());
+        assert!(cfg.timer_id.is_none());
     }
 }
