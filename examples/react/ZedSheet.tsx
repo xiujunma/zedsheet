@@ -38,6 +38,12 @@ export default function ZedSheet({ id = "zedsheet-root", data, onChange }: Props
     });
     return () => {
       cancelled = true;
+      // Drop window/document listeners, body chrome, and mount state (C1).
+      // Fire-and-forget: init may still be in flight; unmount is a no-op
+      // until mount finishes, and remount tears down any prior instance.
+      void load().then((mod) => {
+        mod.unmount(`#${id}`);
+      });
     };
     // Mount once — the sheet owns its state from here on.
     // eslint-disable-next-line react-hooks/exhaustive-deps

@@ -1002,7 +1002,9 @@ impl DataProxy {
         // and a cross-sheet cycle is detected (issue #4).
         let key = (self.name.clone(), ri, ci);
         if visited.contains(&key) {
-            return Ok(Value::Number(0.0));
+            // Surface circular references as `#CIRC!` (H3) instead of
+            // silently coercing to 0, which masked errors in aggregates.
+            return Err(EvalErr::Circ);
         }
         let text = self.get_cell_text(ri, ci);
         if let Some(e) = EvalErr::from_literal(&text) {
@@ -2385,7 +2387,10 @@ impl DataProxy {
     }
 
     pub fn set_link(&mut self, ri: usize, ci: usize, link: Option<String>) {
-        self.get_cell_or_new(ri, ci).link = link;
+        // Normalize / reject dangerous schemes on every write path (H1),
+        // including host `load_data` helpers that bypass the UI.
+        let sanitized = link.and_then(|s| crate::core::link::normalize_link(&s));
+        self.get_cell_or_new(ri, ci).link = sanitized;
     }
 
     // --- Named ranges (issue #21 + Phase 5.5) ---
@@ -4395,6 +4400,8 @@ pub enum EvalErr {
     /// A dynamic-array result couldn't spill because its target range is
     /// obstructed or out of bounds (issue #33).
     Spill,
+    /// A circular reference was detected while evaluating a formula (H3).
+    Circ,
 }
 
 impl EvalErr {
@@ -4408,6 +4415,7 @@ impl EvalErr {
             EvalErr::Num => "#NUM!",
             EvalErr::Calc => "#CALC!",
             EvalErr::Spill => "#SPILL!",
+            EvalErr::Circ => "#CIRC!",
         }
     }
 
@@ -4421,6 +4429,7 @@ impl EvalErr {
             "#NUM!" => Some(EvalErr::Num),
             "#CALC!" => Some(EvalErr::Calc),
             "#SPILL!" => Some(EvalErr::Spill),
+            "#CIRC!" => Some(EvalErr::Circ),
             _ => None,
         }
     }
@@ -7818,9 +7827,56 @@ mod tests {
         for d in reg.borrow_mut().iter_mut() {
             d.set_sheets(&reg);
         }
-        // Would stack-overflow (crash) before the fix; now the guard yields 0.
+        // Would stack-overflow (crash) before the fix; now the guard yields
+        // `#CIRC!` (H3) instead of silently coercing to 0.
         let v = reg.borrow()[0].cell_display_value(0, 0);
-        assert_eq!(v, "0");
+        assert_eq!(v, "#CIRC!");
+    }
+
+    #[test]
+    fn same_sheet_cycle_surfaces_circ() {
+        let mut d = DataProxy::new("sheet1");
+        d.set_cell_text(0, 0, "=A1+1");
+        assert_eq!(d.cell_display_value(0, 0), "#CIRC!");
+        // A↔B cycle
+        d.set_cell_text(0, 0, "=B1");
+        d.set_cell_text(0, 1, "=A1");
+        assert_eq!(d.cell_display_value(0, 0), "#CIRC!");
+        assert_eq!(d.cell_display_value(0, 1), "#CIRC!");
+    }
+
+    #[test]
+    fn set_link_rejects_javascript_scheme() {
+        let mut d = DataProxy::new("sheet1");
+        d.set_link(0, 0, Some("javascript:alert(1)".into()));
+        assert_eq!(d.get_link(0, 0), None);
+        d.set_link(0, 0, Some("https://ok.example".into()));
+        assert_eq!(d.get_link(0, 0).as_deref(), Some("https://ok.example"));
+    }
+
+    #[test]
+    fn load_data_sanitizes_javascript_link() {
+        // Adversarial workbook JSON → set_data/deserialize → open path must
+        // not see a raw `javascript:` URL (H1 load→open).
+        let mut seed = DataProxy::new("sheet1");
+        seed.set_cell_text(0, 0, "click");
+        let mut data = seed.get_data();
+        data["rows"]["_"]["0"]["cells"]["0"]["link"] =
+            serde_json::Value::String("javascript:alert(1)".into());
+        let sheets = crate::core::workbook::deserialize(&data.to_string());
+        assert_eq!(sheets[0].get_link(0, 0), None);
+
+        // Allowed scheme still loads and is safe to open.
+        data["rows"]["_"]["0"]["cells"]["0"]["link"] =
+            serde_json::Value::String("https://ok.example".into());
+        let sheets = crate::core::workbook::deserialize(&data.to_string());
+        assert_eq!(
+            sheets[0].get_link(0, 0).as_deref(),
+            Some("https://ok.example")
+        );
+        assert!(crate::core::link::is_safe_to_open(
+            sheets[0].get_link(0, 0).as_deref().unwrap()
+        ));
     }
 
     #[test]

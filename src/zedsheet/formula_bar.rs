@@ -3,7 +3,6 @@ use super::autocomplete;
 use super::*;
 use crate::component::element::Element;
 use crate::config::CSS_PREFIX;
-use gloo::utils::window;
 use std::cell::RefCell;
 use std::rc::Rc;
 use wasm_bindgen::closure::Closure;
@@ -380,10 +379,7 @@ pub(crate) fn wire_formula_bar(
                 }
                 hide_palette(&menu);
             });
-            window()
-                .add_event_listener_with_callback("mousedown", cb.as_ref().unchecked_ref())
-                .unwrap();
-            cb.forget();
+            crate::teardown::listen_window("mousedown", cb);
         }
     }
 
@@ -522,18 +518,18 @@ pub(crate) fn wire_formula_bar(
             start_cb.as_ref().unchecked_ref(),
         )
         .unwrap();
-        start_cb.forget();
+        crate::teardown::retain_event_or_forget(start_cb);
         let end_cb = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| set_composing(false));
         fi_composing
             .add_event_listener_with_callback("compositionend", end_cb.as_ref().unchecked_ref())
             .unwrap();
-        end_cb.forget();
+        crate::teardown::retain_event_or_forget(end_cb);
         let fi_blur = fi.clone();
         let blur_cb = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| set_composing(false));
         fi_blur
             .add_event_listener_with_callback("blur", blur_cb.as_ref().unchecked_ref())
             .unwrap();
-        blur_cb.forget();
+        crate::teardown::retain_event_or_forget(blur_cb);
     }
 
     if let Some(c) = confirm {

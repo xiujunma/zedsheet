@@ -1,6 +1,5 @@
 #[allow(unused_imports)]
 use super::*;
-use gloo::utils::window;
 use std::cell::RefCell;
 use std::rc::Rc;
 use wasm_bindgen::closure::Closure;
@@ -242,8 +241,7 @@ pub(crate) fn wire_data_validation_modal(
                 *visible_for_outside.borrow_mut() = false;
             }
         });
-        let _ = window().add_event_listener_with_callback("mousedown", cb.as_ref().unchecked_ref());
-        cb.forget();
+        crate::teardown::listen_window("mousedown", cb);
     }
 
     // Escape: close the modal if open.
@@ -263,8 +261,7 @@ pub(crate) fn wire_data_validation_modal(
                 *visible_for_esc.borrow_mut() = false;
             }
         });
-        let _ = window().add_event_listener_with_callback("keydown", cb.as_ref().unchecked_ref());
-        cb.forget();
+        crate::teardown::listen_window("keydown", cb);
     }
 
     // Suppress unused-variable warning for the `set_visible` helper

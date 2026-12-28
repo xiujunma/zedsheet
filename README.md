@@ -43,12 +43,12 @@ formula bar, sheet tabs, menus) is plain DOM, all driven from Rust via
   `Table1[@Amount]`, and combos like `Table1[[#Totals],[Amount]]`.
   Structured refs stay fixed through row/column edits and copy/fill (they
   are name-based), and a whole-column ref spills like any dynamic array
-- **Read-only / per-cell locking**: `setSheetReadOnly("sheet1", true)` blocks
-  every write to that sheet (editor, paste, clear, insert/delete row/col);
-  the per-cell `editable` flag (toggled via the **Cell Editable** context
-  menu item) locks individual cells. Toggling on either side is
-  immediately visible to the other (the registry and the renderer's copy
-  share state)
+- **Read-only / per-cell locking**: `setSheetReadOnly("#grid", "sheet1", true)`
+  blocks every write to that sheet in that mount (editor, paste, clear,
+  insert/delete row/col); the per-cell `editable` flag (toggled via the
+  **Cell Editable** context menu item) locks individual cells. Toggling on
+  either side is immediately visible to the other (the registry and the
+  renderer's copy share state)
 - **Text rotation, shrink-to-fit & indent**: the context menu's **Rotate
   0°/45°/90°/-45°**, **Shrink to fit**, and **Increase/Decrease indent**
   items style the active cell's text. Rotation pivots around the cell
@@ -115,9 +115,10 @@ formula bar, sheet tabs, menus) is plain DOM, all driven from Rust via
   localStorage-backed (`zedsheet::recent::<selector>`)
 - **IndexedDB auto-save** (Phase 5.7): `enable_idb_persist(sel, db,
   store, debounceMs, saveFn, loadFn)` lets the host wire a debounced
-  IDB writer in parallel with localStorage. The engine owns the
-  dedup baseline; the host's `idb_persist_done` resets it so the next
-  real change re-fires
+  IDB writer in parallel with localStorage. The engine debounces with
+  `debounceMs`, calls `saveFn` via a Rust Closure, and invokes
+  `idb_persist_done` when the save Promise resolves (hosts may still
+  call it manually)
 - **Workbook-wide named ranges** (Phase 5.5): names defined on any
   sheet are visible from every other sheet's `get_named_range` lookup.
   Per-sheet names still shadow workbook names with the same key
@@ -257,6 +258,9 @@ export default function ZedSheet({ id = "zedsheet-root", data, onChange }: Props
     });
     return () => {
       cancelled = true;
+      void load().then((mod) => {
+        mod.unmount(`#${id}`);
+      });
     };
     // Mount once — the sheet owns its state from here on.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -289,12 +293,13 @@ import {
   get_data, load_data,        // workbook JSON: snapshot / restore
   export_csv, import_csv,     // active sheet ⇄ CSV text
   export_xlsx, import_xlsx,   // whole workbook ⇄ .xlsx bytes
-  setSheetReadOnly,           // lock / unlock a sheet by name
+  setSheetReadOnly,           // lock / unlock a sheet in a mount
+  unmount,                    // tear down listeners + chrome
 } from "zedsheet";
 
 const json = get_data("#zedsheet-root");      // serialize every sheet
 if (json) load_data("#zedsheet-root", json);  // replace the workbook
-setSheetReadOnly("sheet1", true);             // block all edits to that sheet
+setSheetReadOnly("#zedsheet-root", "sheet1", true); // block edits on that sheet
 
 // Download the workbook as .xlsx
 const bytes = export_xlsx("#zedsheet-root");
@@ -304,6 +309,8 @@ if (bytes) {
   a.download = "workbook.xlsx";
   a.click();
 }
+
+unmount("#zedsheet-root");                    // React / SPA teardown
 ```
 
 **Next.js**: render it client-side only —

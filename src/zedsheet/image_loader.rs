@@ -39,6 +39,13 @@ pub(crate) fn get(url: &str) -> Option<HtmlImageElement> {
     CACHE.with(|c| c.borrow().get(url).and_then(|o| o.clone()))
 }
 
+/// Clear the process-wide image cache (C1). Called from `unmount`;
+/// any remaining mounts will re-fetch via `ensure_loaded` as needed.
+pub(crate) fn clear() {
+    CACHE.with(|c| c.borrow_mut().clear());
+    PENDING.with(|p| p.borrow_mut().clear());
+}
+
 /// Kick off a load for `url` if one isn't already pending or
 /// cached. Idempotent across multiple calls for the same URL.
 /// The load runs in the background; `get` returns the decoded

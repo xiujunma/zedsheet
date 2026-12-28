@@ -56,7 +56,9 @@ impl Element {
             el_et
                 .add_event_listener_with_callback(event_name, cb.as_ref().unchecked_ref())
                 .unwrap();
-            cb.forget();
+            // Retain for the active mount so `unmount` can drop the Closure
+            // (and its captured `Rc` graph) instead of leaking via `forget` (C1).
+            crate::teardown::retain_event_or_forget(cb);
             if let Ok(el) = el_et.dyn_into::<web_sys::Element>() {
                 self.el = Some(el);
             }
@@ -114,7 +116,7 @@ impl Element {
                             use_capture,
                         )
                         .unwrap();
-                    cb.forget(); // TODO cycle collect
+                    crate::teardown::retain_event_or_forget(cb);
                 }
             }
         }

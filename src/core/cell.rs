@@ -95,8 +95,10 @@ pub struct Cell {
     /// workbooks round-tripping unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comments: Option<Vec<Comment>>,
-    /// A hyperlink target (normalized URL), if any.
-    #[serde(default)]
+    /// A hyperlink target (normalized URL), if any. Deserialized through
+    /// [`crate::core::link::normalize_link`] so workbook JSON cannot
+    /// smuggle `javascript:` / `data:` schemes (H1).
+    #[serde(default, deserialize_with = "crate::core::link::deserialize_link")]
     pub link: Option<String>,
     /// Phase 4.5: styled text runs. \`None\` (the default for
     /// pre-4.5 workbooks) means the cell uses the flat \`text\` +

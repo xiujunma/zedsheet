@@ -166,6 +166,15 @@ pub fn arm(selector: &str) {
     });
 }
 
+/// Drop all in-memory persist state for a mount (C1 / `unmount`). Does not
+/// remove the `localStorage` snapshot — hosts may want to restore it on the
+/// next mount of the same selector.
+pub fn clear(selector: &str) {
+    STATE.with(|s| {
+        s.borrow_mut().remove(selector);
+    });
+}
+
 /// Record the current workbook JSON. When armed and the JSON differs from the
 /// last recorded value, persist it to `localStorage` and invoke the host's
 /// `on_change` callback. Called from the UI sync path on every change.

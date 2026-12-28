@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use gloo::utils::{document, window};
+use gloo::utils::document;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast;
 use web_sys::{HtmlCanvasElement, HtmlElement, HtmlInputElement, HtmlTextAreaElement};
@@ -131,6 +131,10 @@ pub struct ZedSheet {
 
 impl ZedSheet {
     pub fn new(selector: &str, options: Options, mut data: DataProxy) -> Self {
+        // Collect listeners / body chrome against this selector so
+        // `unmount` can tear them down (C1).
+        crate::teardown::begin_mount(selector);
+
         let target = document()
             .query_selector(selector)
             .expect("query_selector failed")
@@ -194,6 +198,7 @@ impl ZedSheet {
             // the call resolves to the right method.
             if let Some(cmenu_web) = cmenu_el.el.as_ref() {
                 let _ = body.append_child(cmenu_web);
+                crate::teardown::track_body_node(cmenu_web.clone());
             }
         } else {
             sheet_el.append_child(&mut cmenu_el);
@@ -675,7 +680,7 @@ impl ZedSheet {
             });
             let _ = pop_for_listener
                 .add_event_listener_with_callback("click", cb.as_ref().unchecked_ref());
-            cb.forget();
+            crate::teardown::retain_event_or_forget(cb);
         }
         // Outside click closes the popover.
         {
@@ -699,9 +704,7 @@ impl ZedSheet {
                     *pop_visible_for_outside.borrow_mut() = false;
                 }
             });
-            let _ =
-                window().add_event_listener_with_callback("mousedown", cb.as_ref().unchecked_ref());
-            cb.forget();
+            crate::teardown::listen_window("mousedown", cb);
         }
 
         // AutoFilter dropdown (issue #10): a single reused panel opened from
@@ -744,9 +747,7 @@ impl ZedSheet {
                     *fm_visible_for_outside.borrow_mut() = false;
                 }
             });
-            let _ =
-                window().add_event_listener_with_callback("mousedown", cb.as_ref().unchecked_ref());
-            cb.forget();
+            crate::teardown::listen_window("mousedown", cb);
         }
 
         wire_events(
@@ -1317,6 +1318,8 @@ impl ZedSheet {
         };
 
         sync();
+
+        crate::teardown::end_mount();
 
         Self {
             renderer,

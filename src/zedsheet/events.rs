@@ -37,6 +37,7 @@ pub(crate) fn wire_events(
             "display:none;position:fixed;z-index:400;max-width:240px;background:#fffbe6;border:1px solid #d9c97a;box-shadow:1px 2px 6px rgba(0,0,0,0.2);padding:6px 8px;font-size:12px;white-space:pre-wrap;pointer-events:none;color:#333;",
         );
         document().body().unwrap().append_child(&el).unwrap();
+        crate::teardown::track_body_node(el.clone());
         el
     };
 
@@ -269,9 +270,13 @@ pub(crate) fn wire_events(
             let hit = renderer.borrow().cell_at(x, y);
             if let Some((ri, ci)) = hit {
                 // Ctrl/Cmd-click on a hyperlink cell follows the link.
+                // Allowlist at open time too (H1) in case a stale value
+                // somehow bypassed normalize/deserialize.
                 if me.ctrl_key() || me.meta_key() {
                     if let Some(url) = renderer.borrow().link_at(ri, ci) {
-                        let _ = window().open_with_url_and_target(&url, "_blank");
+                        if crate::core::link::is_safe_to_open(&url) {
+                            let _ = window().open_with_url_and_target(&url, "_blank");
+                        }
                         return;
                     }
                 }
@@ -729,10 +734,7 @@ pub(crate) fn wire_events(
             }
             sync();
         });
-        window()
-            .add_event_listener_with_callback("keydown", cb.as_ref().unchecked_ref())
-            .unwrap();
-        cb.forget();
+        crate::teardown::listen_window("keydown", cb);
     }
 
     // textarea keydown: commit/cancel while editing.
@@ -792,7 +794,7 @@ pub(crate) fn wire_events(
         textarea
             .add_event_listener_with_callback("keydown", cb.as_ref().unchecked_ref())
             .unwrap();
-        cb.forget();
+        crate::teardown::retain_event_or_forget(cb);
 
         // IME composition tracking on the editor textarea (§9 P2). These
         // feed the shared `COMPOSING` flag that `commit_edit` /
@@ -807,17 +809,17 @@ pub(crate) fn wire_events(
                 start_cb.as_ref().unchecked_ref(),
             )
             .unwrap();
-        start_cb.forget();
+        crate::teardown::retain_event_or_forget(start_cb);
         let end_cb = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| set_composing(false));
         textarea
             .add_event_listener_with_callback("compositionend", end_cb.as_ref().unchecked_ref())
             .unwrap();
-        end_cb.forget();
+        crate::teardown::retain_event_or_forget(end_cb);
         let blur_cb = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| set_composing(false));
         textarea
             .add_event_listener_with_callback("blur", blur_cb.as_ref().unchecked_ref())
             .unwrap();
-        blur_cb.forget();
+        crate::teardown::retain_event_or_forget(blur_cb);
     }
 
     // window mouseup: end drag-select and any header/scrollbar/fill drag.
@@ -897,10 +899,7 @@ pub(crate) fn wire_events(
             *dragging.borrow_mut() = false;
             *drag.borrow_mut() = None;
         });
-        window()
-            .add_event_listener_with_callback("mouseup", cb.as_ref().unchecked_ref())
-            .unwrap();
-        cb.forget();
+        crate::teardown::listen_window("mouseup", cb);
     }
 
     // System-clipboard glue: copy/cut/paste between the grid and other apps
