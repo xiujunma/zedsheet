@@ -8,9 +8,11 @@
 //!
 //! **Threat model.** This is a client-side wasm app, so a determined
 //! user can read the hash out of localStorage and brute-force it.
-//! The password is a UX courtesy ("are you sure you want to unlock
-//! this?"), not a security boundary. A simple djb2 hash is
-//! sufficient — same constant-time-ish, deterministic, and tiny.
+//! The code is a UX courtesy ("are you sure you want to unlock
+//! this?"), not a security boundary and not confidentiality. UI copy
+//! says "Lock sheet", never "password protection" of the data. A
+//! simple djb2 hash is sufficient — deterministic and tiny. Real
+//! access control belongs on a server.
 
 use serde::{Deserialize, Serialize};
 

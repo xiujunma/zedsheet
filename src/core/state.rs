@@ -125,45 +125,7 @@ impl Clipboard {
     }
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct History {
-    undo_stack: Vec<String>,
-    redo_stack: Vec<String>,
-}
-
-impl History {
-    pub fn new() -> Self {
-        History::default()
-    }
-
-    pub fn add(&mut self, data: String) {
-        self.undo_stack.push(data);
-        self.redo_stack.clear();
-    }
-
-    pub fn can_undo(&self) -> bool {
-        !self.undo_stack.is_empty()
-    }
-
-    pub fn can_redo(&self) -> bool {
-        !self.redo_stack.is_empty()
-    }
-
-    pub fn undo<F>(&mut self, get_data: F, _set_data: F)
-    where
-        F: Fn() -> String,
-    {
-        if let Some(_state) = self.undo_stack.pop() {
-            self.redo_stack.push(get_data());
-        }
-    }
-
-    pub fn redo<F>(&mut self, get_data: F, _set_data: F)
-    where
-        F: Fn() -> String,
-    {
-        if let Some(_state) = self.redo_stack.pop() {
-            self.undo_stack.push(get_data());
-        }
-    }
-}
+// Undo is owned by `TableRenderer` (workbook snapshots, capped at 100).
+// The old `History` type recorded JSON strings and ignored `set_data` on
+// undo, so `DataProxy::can_undo` could disagree with the toolbar. It was
+// removed (review M7). Do not add a second undo stack here.

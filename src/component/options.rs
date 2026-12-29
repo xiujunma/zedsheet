@@ -16,6 +16,13 @@ pub struct Options {
     pub show_toolbar: bool,
     pub show_bottom_bar: bool,
     pub show_context_menu: bool,
+    /// `Some(true)` restores and writes this mount's `localStorage` snapshot.
+    /// `Some(false)` does neither. `None` restores only for the demo selector
+    /// `#zedsheet` (review M3).
+    pub persist: Option<bool>,
+    /// Ceiling for `SEQUENCE` / `RANDARRAY` / `MAKEARRAY`. `None` keeps the
+    /// default of 20_000 cells (review M2).
+    pub max_array_cells: Option<usize>,
 }
 
 impl Default for Options {
@@ -26,6 +33,8 @@ impl Default for Options {
             show_toolbar: true,
             show_bottom_bar: true,
             show_context_menu: true,
+            persist: None,
+            max_array_cells: None,
         }
     }
 }
