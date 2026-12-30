@@ -513,11 +513,8 @@ pub(crate) fn wire_formula_bar(
         // all) when the element loses focus.
         let fi_composing = fi.clone();
         let start_cb = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| set_composing(true));
-        fi.add_event_listener_with_callback(
-            "compositionstart",
-            start_cb.as_ref().unchecked_ref(),
-        )
-        .unwrap();
+        fi.add_event_listener_with_callback("compositionstart", start_cb.as_ref().unchecked_ref())
+            .unwrap();
         crate::teardown::retain_event_or_forget(start_cb);
         let end_cb = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| set_composing(false));
         fi_composing

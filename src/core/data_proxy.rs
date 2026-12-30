@@ -4,10 +4,10 @@ use crate::core::cell_range::CellRange;
 use crate::core::chart::Chart;
 use crate::core::col::{Col, Cols};
 use crate::core::cond_format::{lerp3_hex, lerp_hex, CondRule};
+use crate::core::formula_cache::{self, FrozenDeps};
 use crate::core::merges::Merges;
 use crate::core::outline::OutlineGroup;
 use crate::core::row::Row;
-use crate::core::formula_cache::{self, FrozenDeps};
 use crate::core::state::{Clipboard, Scroll, Selector};
 use crate::core::table::Table;
 use crate::core::validation::{Validation, Validations};
@@ -1244,8 +1244,7 @@ impl DataProxy {
         visited: &mut Visited,
     ) -> Result<Value, EvalErr> {
         // Cache hits return before this, so the counter measures real evals.
-        self.eval_count
-            .set(self.eval_count.get().saturating_add(1));
+        self.eval_count.set(self.eval_count.get().saturating_add(1));
         // Track the calling cell for position-aware functions (ROW/COLUMN),
         // save/restore so a nested cell-ref eval restores the outer cell on
         // return — `=ROW() + B1 + ROW()` keeps both ROW()s reading this cell

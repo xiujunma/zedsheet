@@ -2982,8 +2982,7 @@ impl TableRenderer {
         let (nr0, nc0, nr1, nc1) = corner_resize_bounds(bounds, corner, ri, ci);
         // Merge-expansion keeps merged cells inside the range, exactly like
         // `select_to`.
-        let (r0, c0, r1, c1) =
-            self.data.expand_range_with_merges(nr0, nc0, nr1, nc1);
+        let (r0, c0, r1, c1) = self.data.expand_range_with_merges(nr0, nc0, nr1, nc1);
         self.selector = SelectorRect {
             ri: r0,
             ci: c0,
@@ -3341,7 +3340,12 @@ fn track_at(
 
 /// Which corner grip (index 0 = TL, 1 = TR, 2 = BL) contains `(x, y)`, if any.
 /// Pure so the grab-radius semantics are host-testable (§9 P2).
-pub(crate) fn corner_handle_hit(rects: &[Option<GripRect>], x: f64, y: f64, tol: f64) -> Option<usize> {
+pub(crate) fn corner_handle_hit(
+    rects: &[Option<GripRect>],
+    x: f64,
+    y: f64,
+    tol: f64,
+) -> Option<usize> {
     rects.iter().enumerate().find_map(|(i, r)| {
         let (hx, hy, hw, hh) = (*r)?;
         (x >= hx - tol && x <= hx + hw + tol && y >= hy - tol && y <= hy + hh + tol).then_some(i)
@@ -3371,7 +3375,8 @@ pub(crate) fn corner_resize_bounds(
 /// [`track_at`], using the same frozen-pane layout so a cell's drawn rect and
 /// its hit-test agree under freeze.
 fn track_offset(
-    idx: usize,    header: f64,
+    idx: usize,
+    header: f64,
     start: usize,
     frozen: usize,
     body_start: usize,
@@ -3878,7 +3883,7 @@ mod tests {
     #[test]
     fn corner_resize_drags_each_corner_with_opposite_fixed() {
         let bounds = (2, 2, 5, 5); // C3:F6
-        // TL dragged to (0, 0): BR (5,5) fixed → (0,0,5,5).
+                                   // TL dragged to (0, 0): BR (5,5) fixed → (0,0,5,5).
         assert_eq!(corner_resize_bounds(bounds, 0, 0, 0), (0, 0, 5, 5));
         // TR dragged to (4, 9): BL (5,2) fixed → (4,2,5,9).
         assert_eq!(corner_resize_bounds(bounds, 1, 4, 9), (4, 2, 5, 9));

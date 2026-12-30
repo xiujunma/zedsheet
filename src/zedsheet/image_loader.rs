@@ -300,7 +300,9 @@ mod tests {
         assert!(!is_allowed_image_url("data:image/png;base64,aaaa"));
         assert!(!is_allowed_image_url("http://cdn.example.com/a.png"));
         assert!(!is_allowed_image_url("//cdn.example.com/a.png"));
-        assert!(!is_allowed_image_url("https://user:pass@cdn.example.com/a.png"));
+        assert!(!is_allowed_image_url(
+            "https://user:pass@cdn.example.com/a.png"
+        ));
         assert!(!is_allowed_image_url("/../secret.png"));
         assert!(!is_allowed_image_url(""));
         assert!(!is_allowed_image_url("https://"));

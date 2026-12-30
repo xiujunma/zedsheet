@@ -131,7 +131,13 @@ pub fn cell_version(sheet: &str, row: usize, col: usize) -> u32 {
 }
 
 fn sheet_epoch(sheet: &str) -> u32 {
-    CLOCK.with(|c| c.borrow().sheets.get(&sheet_key(sheet)).copied().unwrap_or(0))
+    CLOCK.with(|c| {
+        c.borrow()
+            .sheets
+            .get(&sheet_key(sheet))
+            .copied()
+            .unwrap_or(0)
+    })
 }
 
 fn names_epoch() -> u32 {
@@ -201,12 +207,7 @@ impl DepFrame {
                 .cells
                 .iter()
                 .map(|(sheet, row, col)| {
-                    (
-                        sheet.clone(),
-                        *row,
-                        *col,
-                        cell_version(sheet, *row, *col),
-                    )
+                    (sheet.clone(), *row, *col, cell_version(sheet, *row, *col))
                 })
                 .collect(),
             sheets: self
@@ -269,11 +270,7 @@ pub fn push_frame(own_sheet: &str) {
 }
 
 pub fn pop_frame() -> DepFrame {
-    DEP_STACK.with(|s| {
-        s.borrow_mut()
-            .pop()
-            .unwrap_or_else(|| DepFrame::new(""))
-    })
+    DEP_STACK.with(|s| s.borrow_mut().pop().unwrap_or_else(|| DepFrame::new("")))
 }
 
 /// Record a cell read on the formula currently being evaluated, if any.

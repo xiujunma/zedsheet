@@ -240,11 +240,7 @@ pub fn note_change(selector: &str, json: &str) {
     if !proceed {
         return;
     }
-    let write_local = STATE.with(|s| {
-        s.borrow()
-            .get(selector)
-            .is_some_and(|st| st.persist_local)
-    });
+    let write_local = STATE.with(|s| s.borrow().get(selector).is_some_and(|st| st.persist_local));
     if write_local {
         write_storage(selector, json);
     }
@@ -376,7 +372,13 @@ pub fn push_recent_file(selector: &str, name: &str, json: &str, timestamp_ms: u6
     };
     let handle = content_handle(json.as_bytes());
     let bytes = json.len() as u64;
-    let list = upsert_recent(get_recent_files(selector), name, &handle, bytes, timestamp_ms);
+    let list = upsert_recent(
+        get_recent_files(selector),
+        name,
+        &handle,
+        bytes,
+        timestamp_ms,
+    );
     match serde_json::to_string(&list) {
         Ok(serialized) => {
             if let Err(err) = ls.set_item(&recent_files_key(selector), &serialized) {

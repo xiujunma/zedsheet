@@ -533,8 +533,7 @@ pub mod wasm {
             let x = event.offset_x() as f64;
             let y = event.offset_y() as f64;
             let r = down_renderer.borrow();
-            if r.corner_handle_at(x, y, CORNER_TOUCH_TOL_PX).is_some()
-                || r.is_on_fill_handle(x, y)
+            if r.corner_handle_at(x, y, CORNER_TOUCH_TOL_PX).is_some() || r.is_on_fill_handle(x, y)
             {
                 return;
             }
@@ -756,8 +755,8 @@ pub mod wasm {
                 up_sync();
             }
         });
-        let _ = canvas_el
-            .add_event_listener_with_callback("pointerup", up_cb.as_ref().unchecked_ref());
+        let _ =
+            canvas_el.add_event_listener_with_callback("pointerup", up_cb.as_ref().unchecked_ref());
         let _ = canvas_el
             .add_event_listener_with_callback("pointercancel", up_cb.as_ref().unchecked_ref());
         up_cb.forget();
@@ -1172,11 +1171,8 @@ mod tests {
     #[cfg(target_arch = "wasm32")]
     #[test]
     fn corner_drag_wiring_has_required_signature() {
-        let _: fn(
-            &web_sys::Element,
-            crate::zedsheet::SharedRenderer,
-            crate::zedsheet::SyncFn,
-        ) = super::wasm::wire_corner_drag;
+        let _: fn(&web_sys::Element, crate::zedsheet::SharedRenderer, crate::zedsheet::SyncFn) =
+            super::wasm::wire_corner_drag;
     }
 
     // The Phase 8 DOM wiring can't run on the host target (no document),
