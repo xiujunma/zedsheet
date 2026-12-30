@@ -123,10 +123,7 @@ pub fn shift_tables_for_delete(tables: &mut Vec<Table>, is_row: bool, at: usize)
         }
         // A table reduced to its header row alone is dropped too: with no
         // data body left, structured references would all be #REF!.
-        if is_row && t.eri == t.sri {
-            return false;
-        }
-        true
+        !(is_row && t.eri == t.sri)
     });
 }
 

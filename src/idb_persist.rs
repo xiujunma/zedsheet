@@ -37,6 +37,7 @@ use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 
 /// Per-mount IDB config the host registers.
+#[derive(Default)]
 struct MountIdbConfig {
     db_name: String,
     store_name: String,
@@ -51,22 +52,6 @@ struct MountIdbConfig {
     timer_cb: Option<Closure<dyn FnMut()>>,
     save_fn: Option<js_sys::Function>,
     load_fn: Option<js_sys::Function>,
-}
-
-impl Default for MountIdbConfig {
-    fn default() -> Self {
-        Self {
-            db_name: String::new(),
-            store_name: String::new(),
-            debounce_ms: 0,
-            last_json: None,
-            pending_json: None,
-            timer_id: None,
-            timer_cb: None,
-            save_fn: None,
-            load_fn: None,
-        }
-    }
 }
 
 thread_local! {
@@ -120,7 +105,7 @@ fn clear_timer(selector: &str) {
         if let Some(cfg) = m.borrow_mut().get_mut(selector) {
             if let Some(id) = cfg.timer_id.take() {
                 if let Some(w) = web_sys::window() {
-                    let _ = w.clear_timeout_with_handle(id);
+                    w.clear_timeout_with_handle(id);
                 }
             }
             cfg.timer_cb = None;
@@ -157,7 +142,7 @@ fn maybe_save_to_idb_wasm(selector: &str, json: &str) -> bool {
         cfg.pending_json = Some(json.to_string());
         if let Some(id) = cfg.timer_id.take() {
             if let Some(w) = web_sys::window() {
-                let _ = w.clear_timeout_with_handle(id);
+                w.clear_timeout_with_handle(id);
             }
         }
         cfg.timer_cb = None;
