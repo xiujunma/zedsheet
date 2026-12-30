@@ -11,7 +11,7 @@
   <img alt="Rust" src="https://img.shields.io/badge/Rust-000000?logo=rust&logoColor=white">
   <img alt="WebAssembly" src="https://img.shields.io/badge/WebAssembly-654FF0?logo=webassembly&logoColor=white">
   <img alt="tests" src="https://img.shields.io/badge/tests-659%20passing-brightgreen">
-  <a href="./LICENSE"><img alt="MIT" src="https://img.shields.io/badge/license-MIT-blue"></a>
+  <a href="https://github.com/xiujunma/zedsheet/blob/main/LICENSE"><img alt="MIT" src="https://img.shields.io/badge/license-MIT-blue"></a>
 </p>
 
 ![Zedsheet — canvas grid, formula engine, currency formats, notes & links](./docs/screenshot.png)
