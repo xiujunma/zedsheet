@@ -927,7 +927,7 @@ dependencies = [
 
 [[package]]
 name = "zedsheet"
-version = "0.1.16"
+version = "0.2.0"
 dependencies = [
  "calamine",
  "console_error_panic_hook",
